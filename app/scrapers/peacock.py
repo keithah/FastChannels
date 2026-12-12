@@ -40,6 +40,8 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import requests
+
 from .base import (BaseScraper, ChannelData, ConfigField, EVENT_CHANNEL_TAG, ProgramData,
                    infer_language_from_metadata)
 from ..sports import normalize_league, sport_for_league
@@ -78,6 +80,7 @@ _DASH_TTL = 60 * 60  # licenceToken lives for the one playout session; don't reu
 
 EVENT_CHANNEL_PREFIX = 'event:'
 EVENT_PREVIEW_CACHE_KEY = 'peacock_event_preview'
+EVENT_STARTS_CACHE_KEY = 'peacock_event_starts'
 EVENT_UNCATEGORIZED = 'Other'
 # Catalog object ids, not session- or account-scoped — confirmed live 2026-12-05
 # with a fresh account that both still resolve (structured validation errors,
@@ -439,6 +442,7 @@ class PeacockScraper(BaseScraper):
             logger.warning('[peacock] live events fetch failed: %s', e)
             tiles = []
         preview = []
+        starts = {}
         for t in tiles:
             ti = t.get('tileInfo') or {}
             event_id, pvid = ti.get('id'), ti.get('providerVariantId')
@@ -465,6 +469,7 @@ class PeacockScraper(BaseScraper):
                 self.excluded_channel_ids.add(f'{EVENT_CHANNEL_PREFIX}{event_id}:{pvid}')
                 continue
             self._live_event_tiles.append(t)
+            starts[f'{event_id}:{pvid}'] = int(start_dt.timestamp())
             logo = next((img.get('url') for img in ti.get('images') or [] if img.get('type') == 'landscape'), None)
             channels.append(ChannelData(
                 source_channel_id=f'{EVENT_CHANNEL_PREFIX}{event_id}:{pvid}',
@@ -483,6 +488,8 @@ class PeacockScraper(BaseScraper):
             ))
         # The source card's sport/league picker reads this.
         self._update_cache(EVENT_PREVIEW_CACHE_KEY, {'fetched_at': int(time.time()), 'events': preview})
+        if tiles:
+            self._update_cache(EVENT_STARTS_CACHE_KEY, starts)
         return channels
 
     def fetch_epg(self, channels: list[ChannelData], **kwargs) -> list[ProgramData]:
@@ -541,6 +548,32 @@ class PeacockScraper(BaseScraper):
         return programs
 
     # ── Playback / DRM ───────────────────────────────────────────────────────
+
+    def audit_resolve(self, raw_url: str) -> str:
+        if (raw_url or '').removeprefix(SCHEME).startswith(EVENT_CHANNEL_PREFIX):
+            # An upcoming event has no stream yet; its place in the schedule is the check.
+            return raw_url
+        return self.resolve(raw_url)
+
+    def _check_event_manifest(self, channel_id: str, mpd_url: str) -> None:
+        """Peacock mints a playout for an event before it airs, but the CDN has no
+        manifest until the stream is up (404 or 500, seen 2026-12-11). Say so here
+        instead of redirecting the player to it."""
+        try:
+            r = self.session.get(mpd_url, headers={'User-Agent': UA}, timeout=10, stream=True)
+            status = r.status_code
+            r.close()
+        except requests.RequestException as e:
+            logger.info('[peacock] event manifest check skipped for %s: %s', channel_id, e)
+            return
+        if status < 400:
+            return
+        start = (self.cache.get(EVENT_STARTS_CACHE_KEY) or {}).get(channel_id.removeprefix(EVENT_CHANNEL_PREFIX))
+        if start and time.time() < start:
+            when = datetime.fromtimestamp(start, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+            raise RuntimeError(f'Peacock: event has not started yet (scheduled for {when}); '
+                               f'its stream is not up (manifest HTTP {status})')
+        raise RuntimeError(f'Peacock: event stream is not up (manifest HTTP {status})')
 
     def resolve(self, raw_url: str) -> str:
         channel_id = (raw_url or '').removeprefix(SCHEME)
@@ -604,6 +637,8 @@ class PeacockScraper(BaseScraper):
             if key in variants:
                 mpd_url = mpd_url.replace('$dvrWindowDuration$', variants[key]['value'])
                 break
+        if channel_id.startswith(EVENT_CHANNEL_PREFIX):
+            self._check_event_manifest(channel_id, mpd_url)
         protection = j.get('protection') or {}
         licence_token = protection.get('licenceToken')
         if licence_token:
