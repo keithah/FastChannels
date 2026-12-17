@@ -544,6 +544,11 @@ def get_source_config(source_id):
                            'email': saved.get('email'),
                            'signed_in_at': saved.get('cookie_jar_captured_at'),
                            'signin_error': saved.get('signin_error')}
+    if source.name == 'disney_plus':
+        extra['disney_plus'] = {'signed_in': bool(saved.get('access_token')),
+                                'email': saved.get('email'),
+                                'signed_in_at': saved.get('signed_in_at'),
+                                'signin_error': saved.get('signin_error')}
     if source.name == 'nsn':
         extra['nsn'] = _nsn_filter_info(source, saved)
     if source.name == 'mlb':
@@ -2708,6 +2713,20 @@ def clear_hbomax_auth(source_id):
         return err
     cfg = dict(source.config or {})
     for key in ('cookie_jar', 'cookie_jar_captured_at', 'signin_error'):
+        cfg.pop(key, None)
+    source.config = cfg
+    db.session.commit()
+    return jsonify({'status': 'cleared'})
+
+
+@sources_bp.route('/sources/<int:source_id>/disney-plus-auth', methods=['DELETE'])
+def clear_disney_plus_auth(source_id):
+    source = Source.query.get_or_404(source_id)
+    if source.name != 'disney_plus':
+        return jsonify({'error': 'not a disney_plus source'}), 400
+    cfg = dict(source.config or {})
+    for key in ('access_token', 'refresh_token', 'expires_at', 'signed_in_at',
+                'signin_error'):
         cfg.pop(key, None)
     source.config = cfg
     db.session.commit()

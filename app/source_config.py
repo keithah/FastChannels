@@ -73,6 +73,13 @@ def is_source_config_complete(source_name: str, scraper_cls, values: dict | None
         from .scrapers.amazon_sports import amazon_account_config
         return bool(amazon_account_config().get('cookie_header'))
 
+    # Disney+ — "configured" means the account can sign in (email + password)
+    # or has a saved session token. Checked before required_fields because a
+    # saved token is enough even when the password is no longer stored.
+    if source_name == 'disney_plus':
+        return bool(saved.get('access_token') or saved.get('refresh_token')
+                    or ((saved.get('email') or '').strip() and saved.get('password')))
+
     # DirecTV has two sign-in methods: saved email + password, or a code
     # sign-in session (app/scrapers/directv_device_auth.py), which stores neither.
     if source_name == 'directv':

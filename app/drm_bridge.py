@@ -41,6 +41,8 @@ DRM_BRIDGE_TRUSTED_SOURCES = frozenset({
     # PlaybackState=PLAYING on FastChannels Player across two devices, driven the
     # same adb-trigger way as the sources above.
     'peacock',
+    # Disney+ live events use the same BAM Widevine stack as disney_tve/espn.
+    'disney_plus',
 })
 
 

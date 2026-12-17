@@ -13,7 +13,7 @@ Sources are grouped the same way as on the **Sources** page. A handful of free s
 | **Free** | The Roku Channel, Samsung TV Plus, Plex, Xumo Play, LG Channels, Vizio WatchFree+, TCL TV+, Whale TV+, STIRR, FreeLiveSports, Pluto TV, Sling Freestream, Local Now, Vidaa Free TV, ViX, Zeam |
 | **Direct from Networks** (free) | **Free Networks** (over 60 networks that stream on their own sites: DW, NHK, Al Jazeera, Bloomberg, CBS News, NewsNation, CGTN, Yahoo, The CW's FAST lineup, OG Network, Cineverse, Heartland+, Shout! TV, Red Bull TV, sports.tv, the Olympic Channel, TrillerTV, TNA, HSN, QVC, Adult Swim, Bally Sports Live, Hallmark and more), Gray Local News, NCAA, Northeast Sports Network, PBS, C-SPAN |
 | **Free with an account** | Tubi, Amazon Prime Free Channels, FreeCast |
-| **Subscription** | DirecTV Stream, Spectrum, Hulu + Live TV, YouTube TV, Peacock, Fubo, Philo, Frndly TV, ESPN, NFL, CBS, MLB, FOX One, Paramount+, HBO Max, Amazon Sports, B1G+ |
+| **Subscription** | DirecTV Stream, Spectrum, Hulu + Live TV, YouTube TV, Peacock, Fubo, Philo, Frndly TV, ESPN, NFL, CBS, MLB, FOX One, Paramount+, HBO Max, Amazon Sports, Disney+, B1G+ |
 | **TV provider** (TV Everywhere) | Sign in with your cable or streaming provider: A+E Networks, AMC Networks, SundanceTV, CNN, C-SPAN, DAZN (YES, MSG), Discovery, Disney (ABC, FX, Nat Geo, Disney Channel), FOX, NBCUniversal, Versant (USA, E!, Syfy, CNBC, MS NOW, Golf), Warner Bros. Discovery (TBS, TNT, truTV, TCM), Univision, Tennis Channel, Newsmax, NESN, SportsNet Pittsburgh, Monumental Sports, Altitude, MyOutdoorTV, REELZ, beIN SPORTS (NESN, SportsNet Pittsburgh, Monumental, Altitude and beIN SPORTS also take a direct subscription instead of a provider) |
 | **Local** | Your HDHomeRun tuner |
 | **Custom** | Any HLS stream by URL, or your own M3U playlists with their XMLTV guides |
@@ -24,7 +24,7 @@ Sources are grouped the same way as on the **Sources** page. A handful of free s
 - **Fresh streams**: playlist entries point at FastChannels, which resolves a live stream URL each time a channel is tuned, so nothing goes stale.
 - **DRM playback**: Widevine-protected channels play through a real DRM bridge (your choice of [Built-in Capture](#built-in-capture-beta), FastChannels' own Fire TV / Android TV player app, browser-based [PrismCast](https://github.com/hjdhjd/prismcast), or [Charon](docs/charon.md) on a Windows PC; [docs/bridge-methods.md](docs/bridge-methods.md) helps you pick) instead of being dropped.
 - **Guide data**: each source's own guide, plus Gracenote station IDs (native or from a community map) for Channels DVR's guide.
-- **Event channels**: ESPN+, NFL, CBS, Paramount+, Amazon Prime Video, HBO Max, MLB.TV, B1G+, NCAA championship and Northeast Sports Network games show up as temporary channels, titled with full team names, and leave when they're over.
+- **Event channels**: ESPN+, NFL, CBS, Paramount+, Amazon Prime Video, HBO Max, Disney+, MLB.TV, B1G+, NCAA championship and Northeast Sports Network games show up as temporary channels, titled with full team names, and leave when they're over.
 - **Lineup cleanup**: Stream Audit flags dead and DRM channels, and the duplicate resolver picks one copy of a channel carried by several sources.
 
 ## One-click install (easiest)
@@ -276,7 +276,7 @@ who want to make Plex work anyway, **[docs/plex.md](docs/plex.md)** covers both 
 ### FastChannels Player
 
 DRM channels that need real Widevine playback (Sling, PBS, Amazon Prime Free, Amazon Sports, Vidaa,
-Philo, Roku, Fubo, DirecTV Stream, Spectrum, Hulu + Live TV, ESPN, Paramount+, HBO Max, ViX, and the NBCUniversal,
+Philo, Roku, Fubo, DirecTV Stream, Spectrum, Hulu + Live TV, ESPN, Paramount+, HBO Max, Disney+, ViX, and the NBCUniversal,
 Versant, Disney, CNN, Tennis Channel, DAZN, NESN, SportsNet Pittsburgh, Monumental and
 Altitude TV Everywhere sources) can be routed through a real Fire TV /
 Android TV device running FastChannels' own player app, captured back off its HDMI
@@ -396,7 +396,7 @@ FastChannels never connects to a playlist's streams itself, so it adds nothing t
 
 ### Event channels
 
-Some sources carry one-off events rather than 24/7 channels. FastChannels adds each event as a temporary channel with its own guide entry and removes it automatically when it's over. Eleven sources produce them today:
+Some sources carry one-off events rather than 24/7 channels. FastChannels adds each event as a temporary channel with its own guide entry and removes it automatically when it's over. Twelve sources produce them today:
 
 - **ESPN** — opt-in ESPN+, ACC Extra, SEC Plus, ESPN Unlimited, ESPN on ABC, CW Sports and @ESPN events in the next 48 hours, filtered by sport and league on the ESPN source card. An event channel retires two hours after its scheduled end (leaving room for overtime) and is deleted a day later. Events dropped from ESPN's schedule, or excluded by your filter, leave the output right away.
 - **NFL** — opt-in live games in the next 48 hours that your sign-in can play (in-market games through your TV provider or NFL+). Games carried on NFL Network stay on that channel. Same retire/delete timing as ESPN.
@@ -404,6 +404,7 @@ Some sources carry one-off events rather than 24/7 channels. FastChannels adds e
 - **Paramount+** — live sports matches (UEFA, Serie A, EFL, UFC and more), each as its own channel, your local CBS station (24/7 with Premium, its NFL games with Essential), plus the 24/7 Paramount+ Channels (South Park, SpongeBob, CSI and more, and Showtime East/West with a Showtime plan) through a DRM bridge.
 - **Amazon Sports** — live and upcoming Prime Video sports events your account can play, with Amazon's own start and end times.
 - **HBO Max** — live sports events on HBO Max that your plan includes, in the next 48 hours, through a DRM bridge.
+- **Disney+** — live events your Disney+ subscription includes, in the next 48 hours, through a DRM bridge.
 - **MLB** — live MLB.TV games your account can play, plus Mexican Pacific League games, named by matchup.
 - **B1G+** — Big Ten Plus live events in the next two days, filtered by sport and school on the B1G+ source card.
 - **NCAA** — NCAA championship games (mostly DII and DIII) live now or starting within 48 hours, filtered by sport and division on the NCAA source card.
@@ -491,6 +492,7 @@ Disabling a source deletes all its channels from the DB. Re-enabling and running
 | YouTube TV | Signed in on a capture tuner | **Default off.** Your own YouTube TV lineup and guide, played only through [Built-in Capture](#built-in-capture-beta). Sign in on the source card; FastChannels stores no YouTube TV password or token, and one sign-in is shared by every capture tuner. **Channels at once** on the card (default 3, YouTube TV's base plan) caps simultaneous streams. Event feeds such as ESPN and NBCSN extras reuse a small pool of channels |
 | Paramount+ | Paramount+ account | **Default off.** Live sports matches (UEFA, Serie A, EFL, UFC and more) as [event channels](#event-channels), clear HLS that plays anywhere. Adds your local CBS station (picked from the server's location): 24/7 with Premium, or each NFL game as an event channel with Essential. Also adds the 24/7 Paramount+ Channels (South Park, SpongeBob, Paw Patrol, CSI, Star Trek and more; Showtime East/West when your plan includes Showtime), which are Widevine and play only through a DRM bridge. Each group has its own toggle on the source card. Sign in with a code entered at paramountplus.com/activate/androidtv. If you get Paramount+ through your TV provider, connect the provider to your Paramount+ account first (Account → TV Provider on paramountplus.com) |
 | HBO Max (Beta) | HBO Max account | **Default off.** Live sports events your plan includes, as [event channels](#event-channels). Save your HBO Max email and password on the source card and sign in: FastChannels runs the browser sign-in for you (or paste the `st` cookie from a signed-in browser). The session lasts a long time, so sign-in is rare. DRM bridge |
+| Disney+ | Disney+ account | **Default off.** Live events your subscription includes, as [event channels](#event-channels), in the next 48 hours. Save your Disney+ email and password on the source card; FastChannels signs in with the Disney+ app's API and keeps the session with a refresh token (optional profile ID and PIN). DRM bridge |
 | Amazon Sports (Beta) | Amazon Prime Free's sign-in | **Default off.** Live and upcoming Prime Video sports events your account can play, as [event channels](#event-channels). No sign-in of its own: it uses the Amazon Prime Free source's (that source doesn't need to be on). DRM bridge |
 | B1G+ | B1G+ account | **Default off.** Big Ten Plus live events as [event channels](#event-channels), with sport and school filters. Sign in with a code entered at bigtenplus.com/code. Clear HLS, no DRM bridge |
 
