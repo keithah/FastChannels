@@ -493,7 +493,7 @@ def inspect_channel(channel_id):
         return jsonify({'status': 'error', 'detail': str(e)})
 
 
-def _get_playback_info(ch, fast_mode=True, browser=False):
+def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
     """
     Resolve playback URLs and mode for a channel.
     Returns dict: stream_type, preview_url, play_url, playback_mode, license_url,
@@ -868,6 +868,20 @@ def _get_playback_info(ch, fast_mode=True, browser=False):
         license_url = None
         needs_detection = is_fc_player_bridge = False
 
+    fairplay_info = None
+    if fairplay and ch.source and ch.source_channel_id:
+        from ..scrapers.registry import get as _get_scraper
+        fp_cls = _get_scraper(ch.source.name)
+        if fp_cls and getattr(fp_cls, 'fairplay_enabled', False) and fp_cls.fairplay_supported_for(ch):
+            from flask import request as _req
+            from urllib.parse import quote as _quote
+            _base = _req.host_url.rstrip('/')
+            _enc = _quote(ch.source_channel_id, safe='')
+            preview_url = play_url = f'/play/{ch.source.name}/{_enc}/fairplay.m3u8'
+            playback_mode = stream_type = 'hls'
+            license_url = f'{_base}/play/{ch.source.name}/fairplay/license?channel_id={_enc}'
+            fairplay_info = fp_cls.fairplay_preview(_base, ch.source_channel_id)
+
     return {
         'capture_only': capture_only,
         'stream_type': stream_type,
@@ -877,6 +891,7 @@ def _get_playback_info(ch, fast_mode=True, browser=False):
         'license_url': license_url,
         'needs_detection': needs_detection,
         'is_fc_player_bridge': is_fc_player_bridge,
+        'fairplay': fairplay_info,
     }
 
 
@@ -892,13 +907,15 @@ def preview_channel(channel_id):
     ch = Channel.query.get_or_404(channel_id)
     now = datetime.now(timezone.utc)
     fast_mode = request.args.get('detect', '1') == '0'
-    info = _get_playback_info(ch, fast_mode=fast_mode, browser=True)
+    info = _get_playback_info(ch, fast_mode=fast_mode, browser=True,
+                              fairplay=request.args.get('fairplay') == '1')
     stream_type = info['stream_type']
     preview_url = info['preview_url']
     play_url = info['play_url']
     playback_mode = info['playback_mode']
     license_url = info['license_url']
     needs_detection = info['needs_detection']
+    fairplay_info = info.get('fairplay') or {}
 
     current_program = (
         Program.query
@@ -983,6 +1000,7 @@ def preview_channel(channel_id):
             'description': ch.description,
             'license_url': license_url,
             'requires_drm_bridge': bool(ch.requires_drm_bridge),
+            **fairplay_info,
         },
         'current_program': _program_dict(current_program),
         'next_program': _program_dict(next_program),

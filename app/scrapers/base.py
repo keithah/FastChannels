@@ -1,9 +1,13 @@
+import base64
 import copy
+import json
 import logging
 import socket
+import time
 import unicodedata
 from abc import ABC, abstractmethod
 from typing import Optional
+from urllib.parse import quote
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -883,6 +887,81 @@ class BaseScraper(ABC):
         """Returns (body, headers) for a license request.
         Override in scrapers that need auth headers or challenge body transforms."""
         return challenge, cls.license_request_headers(config)
+
+    # ── FairPlay (HLS) DRM ──────────────────────────────────────────────
+    # A scraper with FairPlay support sets fairplay_enabled = True and implements
+    # resolve_fairplay(raw_url). The proxy endpoints in routes/play.py own the
+    # certificate and license exchange, so credentials stay on the server.
+    fairplay_enabled = False
+    fairplay_fields: dict = {}
+    fairplay_unwrapper = ''
+    fairplay_unwrapper_params: dict = {}
+    fairplay_certificate_url = ''
+    fairplay_certificate_headers: dict = {}
+
+    @classmethod
+    def fairplay_supported_for(cls, ch) -> bool:
+        return bool(cls.fairplay_enabled)
+
+    @classmethod
+    def fairplay_preview(cls, base_url: str, channel_id: str) -> dict:
+        info = {k: v for k, v in cls.fairplay_fields.items() if v}
+        info['license_type'] = 'fairplay'
+        info['server_certificate_url'] = (
+            f"{base_url}/play/{cls.source_name}/fairplay/certificate"
+            f"?channel_id={quote(str(channel_id), safe='')}"
+        )
+        return info
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        """Resolve a FairPlay HLS session for raw_url. Returns manifest, license_url,
+        certificate (base64) or certificate_url, license_headers, certificate_headers
+        and expires_at; or None when the channel has no FairPlay stream. Subclasses
+        queue their cache changes with _update_cache."""
+        return None
+
+    def fairplay_cached(self, key: str, mint) -> dict | None:
+        sessions = dict(self.cache.get('fairplay_sessions') or {})
+        cached = sessions.get(key)
+        if isinstance(cached, dict) and float(cached.get('expires_at') or 0) > time.time():
+            return cached
+        data = mint()
+        if not data:
+            return None
+        data = dict(data)
+        data.setdefault('expires_at', time.time() + 600)
+        sessions[key] = data
+        self._update_cache('fairplay_sessions', sessions)
+        return data
+
+    @classmethod
+    def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
+                                         channel_id: str | None = None) -> tuple[bytes, dict]:
+        return body, dict(session.get('license_headers') or {})
+
+    @classmethod
+    def process_fairplay_license_response(cls, response_bytes: bytes, session: dict | None = None) -> bytes:
+        data = response_bytes
+        for step in (cls.fairplay_unwrapper or '').split(','):
+            step = step.strip().lower()
+            if not step:
+                continue
+            if step == 'json':
+                obj = json.loads(data.decode('utf-8'))
+                path = str((cls.fairplay_unwrapper_params or {}).get('path_data') or '')
+                for part in path.replace('.', '/').split('/'):
+                    if part:
+                        obj = obj.get(part) if isinstance(obj, dict) else None
+                if obj is None:
+                    return response_bytes
+                data = obj.encode('utf-8') if isinstance(obj, str) else bytes(obj)
+            elif step == 'base64':
+                raw = data.strip()
+                if not raw:
+                    return response_bytes
+                raw += b'=' * (-len(raw) % 4)
+                data = base64.b64decode(raw)
+        return data
 
     def run(self) -> tuple[list[ChannelData], list[ProgramData]]:
         channels = self.fetch_channels()

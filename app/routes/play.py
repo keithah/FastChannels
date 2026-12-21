@@ -3545,6 +3545,137 @@ def license_certificate(source_name: str):
     abort(502)
 
 
+# ── FairPlay (HLS) DRM proxy ─────────────────────────────────────────────────
+
+def _persist_fairplay_updates(scraper, channel, label):
+    try:
+        if getattr(scraper, '_pending_config_updates', None):
+            persist_source_config_updates(channel.source_id, scraper._pending_config_updates, wait=False)
+        if getattr(scraper, '_pending_cache_updates', None):
+            persist_source_cache_updates(channel.source_id, scraper._pending_cache_updates, wait=False)
+    except Exception as exc:  # noqa: BLE001 - cache persistence never breaks playback
+        logger.warning('[fairplay] failed to persist updates for %s: %s', label, exc)
+
+
+def _fairplay_channel(source_name, raw_id):
+    return (Channel.query.join(Source)
+            .filter(Source.name == source_name, Channel.source_channel_id == raw_id).first())
+
+
+@play_bp.route('/play/<source_name>/<channel_id>/fairplay.m3u8')
+def fairplay_manifest(source_name: str, channel_id: str):
+    """Resolve a FairPlay HLS manifest and redirect the player to it."""
+    from urllib.parse import unquote as _unquote
+    raw_id = _unquote(channel_id)
+    scraper_cls = registry.get(source_name)
+    if not scraper_cls or not getattr(scraper_cls, 'fairplay_enabled', False):
+        abort(404)
+    channel = _fairplay_channel(source_name, raw_id)
+    if not channel:
+        abort(404)
+    if _channel_is_retired(channel):
+        return _gone_response()
+    scraper = scraper_cls(config=channel.source.config or {})
+    session = None
+    try:
+        session = scraper.resolve_fairplay(channel.stream_url)
+    except Exception as exc:  # noqa: BLE001 - report as unavailable, as play() does
+        logger.warning('[fairplay] resolve failed source=%s channel=%s: %s', source_name, raw_id, exc)
+    finally:
+        _persist_fairplay_updates(scraper, channel, f'{source_name}/{raw_id}')
+    if not session or not session.get('manifest'):
+        return _unavailable_response()
+    return redirect(session['manifest'], 302)
+
+
+@play_bp.route('/play/<source_name>/fairplay/certificate')
+def fairplay_certificate(source_name: str):
+    """Serve the FairPlay application certificate bytes to the player."""
+    import base64 as _b64
+    scraper_cls = registry.get(source_name)
+    if not scraper_cls or not getattr(scraper_cls, 'fairplay_enabled', False):
+        abort(404)
+    channel_id = request.args.get('channel_id') or ''
+    channel = _fairplay_channel(source_name, channel_id) if channel_id else None
+    if channel_id and not channel:
+        abort(404)
+    scraper = scraper_cls(config=(channel.source.config if channel else {}) or {})
+    session = None
+    try:
+        if channel:
+            session = scraper.resolve_fairplay(channel.stream_url)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[fairplay-cert] resolve failed source=%s channel=%s: %s', source_name, channel_id, exc)
+    finally:
+        if channel:
+            _persist_fairplay_updates(scraper, channel, f'{source_name}/{channel_id}')
+    cert = (session or {}).get('certificate') or ''
+    if cert:
+        try:
+            return Response(_b64.b64decode(cert), mimetype='application/octet-stream')
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('[fairplay-cert] bad cached certificate for %s: %s', source_name, exc)
+    cert_url = (session or {}).get('certificate_url') or getattr(scraper_cls, 'fairplay_certificate_url', '')
+    if cert_url:
+        try:
+            cert_headers = ((session or {}).get('certificate_headers')
+                            or getattr(scraper_cls, 'fairplay_certificate_headers', {}) or {})
+            r = _requests.get(cert_url, headers=cert_headers, timeout=15)
+            r.raise_for_status()
+            return Response(r.content, mimetype='application/octet-stream')
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('[fairplay-cert] fetch failed source=%s channel=%s: %s', source_name, channel_id, exc)
+            abort(502)
+    abort(404)
+
+
+@play_bp.route('/play/<source_name>/fairplay/license', methods=['POST'])
+def fairplay_license(source_name: str):
+    """Proxy a FairPlay license exchange, keeping upstream auth on the server."""
+    scraper_cls = registry.get(source_name)
+    if not scraper_cls or not getattr(scraper_cls, 'fairplay_enabled', False):
+        abort(404)
+    channel_id = request.args.get('channel_id') or ''
+    if not channel_id:
+        return jsonify({'error': 'channel_id is required'}), 400
+    channel = _fairplay_channel(source_name, channel_id)
+    if not channel:
+        abort(404)
+    body = request.get_data()
+    if not body:
+        abort(400)
+    if len(body) > 131072:
+        abort(413)
+    scraper = scraper_cls(config=channel.source.config or {})
+    session = None
+    try:
+        session = scraper.resolve_fairplay(channel.stream_url)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[fairplay-license] resolve failed source=%s channel=%s: %s', source_name, channel_id, exc)
+    finally:
+        _persist_fairplay_updates(scraper, channel, f'{source_name}/{channel_id}')
+    if not session or not session.get('license_url'):
+        return _unavailable_response()
+    cfg = {**(channel.source.config or {}), **scraper.cache}
+    try:
+        upstream_body, headers = scraper_cls.prepare_fairplay_license_request(
+            body, cfg, session, channel_id=channel_id)
+        headers = dict(headers or {})
+        headers.setdefault('Content-Type', 'application/octet-stream')
+        r = _requests.post(session['license_url'], data=upstream_body, headers=headers, timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[fairplay-license] request failed source=%s channel=%s: %s', source_name, channel_id, exc)
+        abort(502)
+    if r.status_code >= 400:
+        logger.warning('[fairplay-license] %s channel=%s upstream HTTP %s (%.200s)',
+                       source_name, channel_id, r.status_code, r.content or b'')
+        abort(502)
+    try:
+        response_bytes = scraper_cls.process_fairplay_license_response(r.content, session)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[fairplay-license] unwrap failed source=%s channel=%s: %s', source_name, channel_id, exc)
+        abort(502)
+    return Response(response_bytes, mimetype='application/octet-stream')
 
 
 @play_bp.route('/play/<source_name>/<channel_id>.m3u8')
