@@ -2107,18 +2107,12 @@ def _bridge_coverage(methods: list[dict]) -> dict:
         cls = scrapers.get(name)
         return (getattr(cls, 'display_name', None) or name) if cls else name
 
-    from .. import capture as _capture
+    from ..drm_bridge import method_serves_source
 
     def _cells(name: str, enabled: bool) -> dict:
         cells = {}
         for key in ('prismcast', 'charon', 'capture', 'hdmi', 'ah4c', 'adbtuner', 'external'):
-            # Built-in capture is PrismCast's approach inside FC, minus the sources
-            # whose license servers refuse Linux Chrome; the Player methods need the
-            # per-source verified list.
-            if (key == 'capture' and name in _capture.INCOMPATIBLE_SOURCES) or (
-                    key != 'capture' and name in _capture.SITE_SOURCES):
-                cells[key] = 'na'
-            elif key in ('hdmi', 'ah4c', 'adbtuner', 'external') and name not in DRM_BRIDGE_TRUSTED_SOURCES:
+            if not method_serves_source(key, name):
                 cells[key] = 'na'
             elif not enabled:
                 cells[key] = 'supported'
@@ -2140,9 +2134,11 @@ def _bridge_coverage(methods: list[dict]) -> dict:
                 continue
             base = Channel.query.filter_by(source_id=source.id, is_active=True, is_enabled=True)
             enabled_rows.append({
+                'id': source.id,
                 'name': source.name,
                 'display_name': source.display_name or _label(source.name),
                 'cells': _cells(source.name, True),
+                'bridge_method': source.bridge_method or '',
                 'channel_count': base.count(),
                 'candidate_count': base.filter_by(requires_drm_bridge=True).count(),
             })
@@ -2314,6 +2310,7 @@ def bridge():
         capture_available=_capture_is_active(),
         external_player_enabled=_fc_player_bridge.external_player_configured(app_settings),
         external_player_token=_fc_player_bridge.external_player_token(app_settings),
+        external_player_playlist_url=app_settings.external_player_playlist_url or '',
         external_player_token_from_env=bool(_fc_player_bridge.external_player_token_from_env()),
         external_player_env_name=_fc_player_bridge.EXTERNAL_PLAYER_TOKEN_ENV,
         fc_player_configured=bool(

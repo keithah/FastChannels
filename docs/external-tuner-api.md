@@ -95,10 +95,10 @@ Use it to check that the URL and token work and which features the server has.
 
 ### `GET /channels`
 
-The channels that play only through FastChannels Player: the same set as the
-`/m3u/fc-player` playlist. That means channels that are enabled, active and marked for
-bridge output, from an enabled source the Player can decrypt. Retired channels are
-left out.
+The channels that play only through FastChannels Player: enabled, active channels
+marked for bridge output, from an enabled source the Player can decrypt, whose
+source is Auto or assigned to External tuner on the Bridge page. Retired channels
+are left out.
 
 ```json
 {
@@ -278,3 +278,23 @@ v1 stays compatible: fields may be added to responses, but none are renamed, rem
 or change type, and the paths and status codes stay the same. Ignore fields you don't
 recognize. An incompatible change would get a new path (`/api/external-player/v2`), and
 `/capabilities` lists what a server supports.
+
+## Per-source bridge choice
+
+The Bridge page has a **Which bridge each source uses** section. For each
+DRM-capable source you can keep **Auto** (the default: every enabled method that
+serves it carries its DRM channels) or pick one method, for example Charon or
+External tuner (APITuner). A picked method is the only one whose playlists and
+external-tuner API include that source's DRM channels.
+
+FastChannels serves one bridge playlist at `/channels.m3u8`. Each channel uses
+its selected method's stream URL. If that method is unavailable or an external
+tuner has no matching stream, the playlist omits the channel. Auto can fall
+back to the next available method.
+
+Set the tuner's M3U URL on the External tuners panel. For reliable matching,
+publish the catalog's `tvg_id` as `tvg-id`, or use `source:channel_id` as
+`channel-id`. FastChannels also recognizes the stable IDs APITuner 0.1.36
+generates on import, even after a rename or renumber. A bare `channel-id`
+must be unique across local bridge channels and identify a single external
+stream. The last fallback requires both the original number and name.
