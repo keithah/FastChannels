@@ -3656,6 +3656,11 @@ def fairplay_license(source_name: str):
         _persist_fairplay_updates(scraper, channel, f'{source_name}/{channel_id}')
     if not session or not session.get('license_url'):
         return _unavailable_response()
+    if '{SKD-' in session['license_url']:
+        # Only the player can fill this in from the playlist's key URI: fairplay=direct.
+        logger.warning('[fairplay-license] %s channel=%s has a license URL only a player can complete',
+                       source_name, channel_id)
+        abort(502)
     cfg = {**(channel.source.config or {}), **scraper.cache}
     try:
         upstream_body, headers = scraper_cls.prepare_fairplay_license_request(

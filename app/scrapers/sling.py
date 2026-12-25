@@ -320,7 +320,7 @@ class SlingScraper(BaseScraper):
             end = re.search(r"/(\d{8}T\d{6})Z/[^/]+/master_", manifest)
             if end:
                 block_end = datetime.strptime(end.group(1) + "+0000", "%Y%m%dT%H%M%S%z").timestamp()
-                session["expires_at"] = max(time.time() + 30, min(time.time() + 600, block_end))
+                session["expires_at"] = min(time.time() + 600, block_end)
             return session
 
         return self.fairplay_cached(f"sling:{channel_guid}", mint)

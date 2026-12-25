@@ -502,7 +502,7 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
             return None
 
         def mint():
-            # Always the TV-provider sign-in: the MS NOW Membership path is Widevine only.
+            # Always the TV-provider sign-in; see fairplay_supported_for.
             assets = self._video_assets(cid, page, ch, key)
             fairplay = assets.get('fairPlayCmaf') or assets.get('fairPlay') or {}
             if not fairplay.get('url') or not fairplay.get('licenseToken'):
@@ -541,8 +541,16 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
 
         return ((body.get('linearchannel') or {}).get('streamingInfo') or {}).get('videoAssets') or {}
 
-    def _has_provider_signin(self) -> bool:
-        account = tve_account_for(self.source_name)
+    @classmethod
+    def fairplay_supported_for(cls, ch) -> bool:
+        # MS NOW on a Membership alone is Widevine only: FairPlay needs the TV-provider sign-in.
+        if ch.source_channel_id == msnow.CHANNEL_ID and msnow.configured((ch.source.config if ch.source else None) or {}):
+            return cls._has_provider_signin()
+        return super().fairplay_supported_for(ch)
+
+    @classmethod
+    def _has_provider_signin(cls) -> bool:
+        account = tve_account_for(cls.source_name)
         return bool(account and ((account.config or {}).get('versant_mvpd_auth') or {}).get('client_id'))
 
     def _membership_asset(self) -> dict:
