@@ -913,6 +913,34 @@ class BaseScraper(ABC):
         )
         return info
 
+    @classmethod
+    def fairplay_direct(cls, session: dict, config: dict, channel_id: str | None = None) -> dict | None:
+        """What a player needs to do the FairPlay exchange with the service itself, from a
+        resolve_fairplay() session: the license URL and its headers, the certificate, the
+        request body template and how to unwrap the answer (the keys Kodi's avplayer.drm
+        takes). None when the exchange can only be done here, because the request is built
+        from the SPC in a way a template can't express: the player then gets the proxy URLs
+        of fairplay_preview()."""
+        info = {k: v for k, v in cls.fairplay_fields.items() if v}
+        info['license_type'] = 'fairplay'
+        info['license_url'] = session['license_url']
+        info['license_headers'] = {**(info.get('license_headers') or {}),
+                                   **(session.get('license_headers') or {})}
+        if session.get('certificate'):
+            info['server_certificate'] = session['certificate']
+        else:
+            info['server_certificate_url'] = session.get('certificate_url') or cls.fairplay_certificate_url
+            cert_headers = session.get('certificate_headers') or cls.fairplay_certificate_headers
+            if cert_headers:
+                info['server_certificate_headers'] = dict(cert_headers)
+        if cls.fairplay_unwrapper:
+            info['unwrapper'] = cls.fairplay_unwrapper
+            if cls.fairplay_unwrapper_params:
+                info['unwrapper_params'] = dict(cls.fairplay_unwrapper_params)
+        if session.get('expires_at'):
+            info['expires_at'] = session['expires_at']
+        return info
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         """Resolve a FairPlay HLS session for raw_url. Returns manifest, license_url,
         certificate (base64) or certificate_url, license_headers, certificate_headers

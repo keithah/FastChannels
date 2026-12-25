@@ -640,6 +640,13 @@ class HuluLiveScraper(BaseScraper):
         return self.fairplay_cached(f'hulu_live:{cid}', mint)
 
     @classmethod
+    def fairplay_direct(cls, session: dict, config: dict, channel_id: str | None = None) -> dict | None:
+        # The SPC goes up base64 and the CKC comes back base64, as the proxy does it.
+        info = super().fairplay_direct(session, config, channel_id)
+        info.update(req_data=base64.b64encode(b'{CHA-B64}').decode('ascii'), unwrapper='base64')
+        return info
+
+    @classmethod
     def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
                                          channel_id: str | None = None) -> tuple[bytes, dict]:
         return base64.b64encode(body), dict(session.get('license_headers') or {})

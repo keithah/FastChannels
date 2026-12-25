@@ -749,6 +749,15 @@ class AmazonPrimeFreeScraper(BaseScraper):
         return self.fairplay_cached(f'{self.source_name}:{station_id}', mint)
 
     @classmethod
+    def fairplay_direct(cls, session: dict, config: dict, channel_id: str | None = None) -> dict | None:
+        # The request body carries this session's envelope and handoff token beside the SPC.
+        info = super().fairplay_direct(session, config, channel_id)
+        body, _ = cls.prepare_fairplay_license_request(
+            b'{"licenseChallenge":"{CHA-B64}"}', config, session, channel_id)
+        info['req_data'] = base64.b64encode(body).decode('ascii')
+        return info
+
+    @classmethod
     def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
                                          channel_id: str | None = None) -> tuple[bytes, dict]:
         try:
