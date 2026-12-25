@@ -931,7 +931,7 @@ def preview_channel(channel_id):
     now = datetime.now(timezone.utc)
     fast_mode = request.args.get('detect', '1') == '0'
     info = _get_playback_info(ch, fast_mode=fast_mode, browser=True,
-                              fairplay={'1': 'direct', 'proxy': 'proxy'}.get(request.args.get('fairplay') or '', False))
+                              fairplay={'1': 'proxy', 'proxy': 'proxy', 'direct': 'direct'}.get(request.args.get('fairplay') or '', False))
     stream_type = info['stream_type']
     preview_url = info['preview_url']
     play_url = info['play_url']
