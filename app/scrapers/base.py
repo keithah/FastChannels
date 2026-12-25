@@ -2,12 +2,13 @@ import base64
 import copy
 import json
 import logging
+import re
 import socket
 import time
 import unicodedata
 from abc import ABC, abstractmethod
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -948,11 +949,36 @@ class BaseScraper(ABC):
         queue their cache changes with _update_cache."""
         return None
 
+    @staticmethod
+    def hls_skd_uri(manifest_url: str, headers: dict, timeout: int = 20, carry_param: str | None = None) -> str:
+        """Follow one or two HLS playlist hops to the FairPlay skd:// key URI, '' if there
+        is none. With carry_param, a child URL without that query parameter takes the
+        manifest's."""
+        carried = (parse_qs(urlsplit(manifest_url).query).get(carry_param) or [''])[0] if carry_param else ''
+        current = manifest_url
+        for _ in range(3):
+            r = requests.get(current, headers=headers, timeout=timeout)
+            r.raise_for_status()
+            text = r.text or ''
+            m = re.search(r'URI="(skd://[^"]+)"', text)
+            if m:
+                return m.group(1)
+            nxt = next((ln.strip() for ln in text.splitlines()
+                        if ln.strip() and not ln.strip().startswith('#')), None)
+            if not nxt:
+                break
+            current = urljoin(current, nxt)
+            if carried and f'{carry_param}=' not in current:
+                current += ('&' if '?' in current else '?') + f'{carry_param}={carried}'
+        return ''
+
     def fairplay_cached(self, key: str, mint) -> dict | None:
-        sessions = dict(self.cache.get('fairplay_sessions') or {})
-        cached = sessions.get(key)
-        if isinstance(cached, dict) and float(cached.get('expires_at') or 0) > time.time():
-            return cached
+        now = time.time()
+        # Expired sessions go, so one per event ever played does not stay in the cache.
+        sessions = {k: v for k, v in (self.cache.get('fairplay_sessions') or {}).items()
+                    if isinstance(v, dict) and float(v.get('expires_at') or 0) > now}
+        if key in sessions:
+            return sessions[key]
         data = mint()
         if not data:
             return None
@@ -978,7 +1004,9 @@ class BaseScraper(ABC):
                 obj = json.loads(data.decode('utf-8'))
                 path = str((cls.fairplay_unwrapper_params or {}).get('path_data') or '')
                 for part in path.replace('.', '/').split('/'):
-                    if part:
+                    if isinstance(obj, list) and part.isdigit():
+                        obj = obj[int(part)] if int(part) < len(obj) else None
+                    elif part:
                         obj = obj.get(part) if isinstance(obj, dict) else None
                 if obj is None:
                     return response_bytes

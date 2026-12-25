@@ -247,7 +247,7 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
                 raise TVEAuthError(f'CNN TVE: CNN refused the TV-provider token: HTTP {r.status_code} {_bolt_error(r)}')
             state = _merge_state(state, r.headers.get('x-wbd-session-state'))
             r = self._bolt_post(bolt, '/any/playback/v1/playbackInfo', self._playback_body(bolt, cid, fairplay),
-                                state, _IOS_HEADERS(bolt['device_id']) if fairplay else None)
+                                state, _ios_headers(bolt['device_id']) if fairplay else None)
             if _bolt_token_rejected(r) and not attempt:
                 continue
             break
@@ -444,7 +444,7 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
         return TVEAuthError(message)
 
 
-def _IOS_HEADERS(device_id: str) -> dict:
+def _ios_headers(device_id: str) -> dict:
     return {
         'User-Agent': ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 '
                        '(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'),

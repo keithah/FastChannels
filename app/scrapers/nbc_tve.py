@@ -1058,14 +1058,11 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
             if '.m3u8' not in manifest_url:
                 raise RuntimeError(f'NBC TVE: no FairPlay stream for {stream_access_name}.')
             match = re.search(r'/channel\(([^)]+)\)/', manifest_url)
-            config = {
-                'nbc_page_config': self._discover_page_config(),
-                'nbc_playback': {stream_access_name: {'cdn_channel': match.group(1)}} if match else {},
-            }
+            secret = (self._discover_page_config() or {}).get('drm_proxy_secret')
             return {
                 'manifest': manifest_url,
-                'license_url': self.get_license_url(config, stream_access_name, fairplay=True),
-                'certificate_url': FAIRPLAY_CERT_URL,
+                'license_url': (self._drm_proxy_url(secret, match.group(1) if match else stream_access_name, 'fairplay')
+                                if secret else self.license_url),
                 'license_headers': {'Content-Type': 'text/plain'},
                 'expires_at': time.time() + _FAIRPLAY_SESSION_TTL,
             }
@@ -1133,21 +1130,24 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
         return {'Content-Type': 'application/octet-stream'}
 
     @classmethod
-    def get_license_url(cls, config: dict, channel_id: str | None = None, fairplay: bool = False) -> str | None:
-        page_config = config.get('nbc_page_config') or {}
-        drm_proxy_secret = page_config.get('drm_proxy_secret')
+    def get_license_url(cls, config: dict, channel_id: str | None = None) -> str | None:
+        drm_proxy_secret = (config.get('nbc_page_config') or {}).get('drm_proxy_secret')
         if not drm_proxy_secret or not channel_id:
             return cls.license_url
         # keyId must be the CDN channel token resolve() cached, not our
         # source_channel_id — see the note in resolve(). Falling back to
         # channel_id keeps national feeds working if the cache is cold.
         key_id = ((config.get('nbc_playback') or {}).get(channel_id) or {}).get('cdn_channel') or channel_id
+        return cls._drm_proxy_url(drm_proxy_secret, key_id, 'widevine')
+
+    @staticmethod
+    def _drm_proxy_url(secret: str, key_id: str, system: str) -> str:
+        """The drm-proxy license URL for 'widevine' or 'fairplay', signed for now."""
         timestamp_ms = int(time.time() * 1000)
-        secret_value = f'{timestamp_ms}{"fairplay" if fairplay else "widevine"}'
-        signature = hmac.new(drm_proxy_secret.encode(), secret_value.encode(), hashlib.sha256).hexdigest()
+        signature = hmac.new(secret.encode(), f'{timestamp_ms}{system}'.encode(), hashlib.sha256).hexdigest()
         return (
-            f'{DRM_PROXY_FAIRPLAY_URL if fairplay else DRM_PROXY_LICENSE_URL}?time={timestamp_ms}&hash={signature}'
-            f'&device=web&keyId={quote(key_id, safe="")}'
+            f'{DRM_PROXY_FAIRPLAY_URL if system == "fairplay" else DRM_PROXY_LICENSE_URL}'
+            f'?time={timestamp_ms}&hash={signature}&device=web&keyId={quote(key_id, safe="")}'
         )
 
     @classmethod

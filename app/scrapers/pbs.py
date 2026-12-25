@@ -507,7 +507,7 @@ class PBSScraper(BaseScraper):
         return {
             "manifest": manifest,
             "license_url": license_url,
-            "certificate_url": (feed.get("fairplay_certificate") or "").strip() or FAIRPLAY_CERT_URL,
+            "certificate_url": (feed.get("fairplay_certificate") or "").strip(),
             "license_headers": {**self.license_request_headers(self.config),
                                 "Content-Type": "application/octet-stream"},
         }

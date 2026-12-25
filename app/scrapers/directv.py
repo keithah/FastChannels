@@ -873,6 +873,8 @@ class DirectvScraper(BaseScraper):
         'req_data': base64.b64encode(b'{"spc":"{CHA-B64}","key":"{SKD-ID}"}').decode('ascii'),
         'license_headers': {'Content-Type': 'application/json'},
     }
+    fairplay_unwrapper = 'json,base64'
+    fairplay_unwrapper_params = {'path_data': 'licenseData/0'}
     stream_audit_enabled  = True
     # Email + password, or a code sign-in session (which stores neither).
     audit_requires_config = [('username', 'refresh_token'), ('password', 'refresh_token')]
@@ -1472,12 +1474,11 @@ class DirectvScraper(BaseScraper):
     @classmethod
     def _fairplay_activate(cls, config: dict, spc_b64: str) -> str:
         """An identity cookie for this account's FairPlay licenses, kept in the source cache."""
-        bearer = config.get('bearer_token') or ''
-        r = requests.post(_FAIRPLAY_ACTIVATE_URL, timeout=20, headers={
-            **cls.license_request_headers(config), 'Content-Type': 'application/json',
-            'Accept': 'application/json', 'Authorization': f'Bearer {bearer}',
-        }, json={'bearerToken': bearer, 'activationToken': config.get('activation_token') or '',
-                 'activationChallenge': spc_b64})
+        r = requests.post(_FAIRPLAY_ACTIVATE_URL, timeout=20, headers=cls._fairplay_headers(config), json={
+            'bearerToken': config.get('bearer_token') or '',
+            'activationToken': config.get('activation_token') or '',
+            'activationChallenge': spc_b64,
+        })
         try:
             data = r.json()
         except ValueError:
@@ -1506,51 +1507,52 @@ class DirectvScraper(BaseScraper):
         return cookie
 
     @classmethod
-    def _fairplay_license_request(cls, config: dict, channel_id: str | None, identity: str,
-                                  spc_b64: str, key: str) -> tuple[dict, dict]:
+    def _fairplay_headers(cls, config: dict) -> dict:
+        return {**cls.license_request_headers(config), 'Content-Type': 'application/json',
+                'Accept': 'application/json', 'Authorization': f'Bearer {config.get("bearer_token") or ""}'}
+
+    @classmethod
+    def _fairplay_license_body(cls, config: dict, channel_id: str | None, identity: str,
+                               spc_b64: str, key: str) -> bytes:
         cached = (config.get('directv_playback') or {}).get(channel_id or '') or {}
-        body = {
+        return json.dumps({
             'contentID': cached.get('license_content_id') or channel_id or '',
             'contentType': '2',
             'identityCookie': identity,
             'authorizationToken': cached.get('play_token') or '',
             'licenseChallenge': spc_b64,
             'keyReference': key,
-        }
-        headers = {
-            **cls.license_request_headers(config), 'Content-Type': 'application/json',
-            'Accept': 'application/json', 'Authorization': f'Bearer {config.get("bearer_token") or ""}',
-        }
-        return body, headers
+        }).encode('utf-8')
 
     @classmethod
     def fairplay_direct(cls, session: dict, config: dict, channel_id: str | None = None) -> dict | None:
         identity = cls._fairplay_identity(config)
         if not identity:
             return None  # not activated yet: the first exchange goes through our proxy
-        body, headers = cls._fairplay_license_request(config, channel_id, identity, '{CHA-B64}', '{SKD-ID}')
-        return {
-            'license_type': 'fairplay', 'license_url': session['license_url'], 'license_headers': headers,
-            'server_certificate': session['certificate'],
-            'req_data': base64.b64encode(json.dumps(body).encode()).decode('ascii'),
-            'unwrapper': 'json,base64', 'unwrapper_params': {'path_data': 'licenseData/0'},
-        }
+        info = super().fairplay_direct(session, config, channel_id)
+        info['license_headers'] = cls._fairplay_headers(config)
+        info['req_data'] = base64.b64encode(
+            cls._fairplay_license_body(config, channel_id, identity, '{CHA-B64}', '{SKD-ID}')).decode('ascii')
+        return info
 
     @classmethod
     def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
                                          channel_id: str | None = None) -> tuple[bytes, dict]:
         asked = json.loads(body.decode('utf-8'))
-        spc, key = asked['spc'], asked.get('key') or ''
+        spc = asked['spc']
         identity = cls._fairplay_identity(config) or cls._fairplay_activate(config, spc)
-        out, headers = cls._fairplay_license_request(config, channel_id, identity, spc, key)
-        return json.dumps(out).encode('utf-8'), headers
+        return (cls._fairplay_license_body(config, channel_id, identity, spc, asked.get('key') or ''),
+                cls._fairplay_headers(config))
 
     @classmethod
     def process_fairplay_license_response(cls, response_bytes: bytes, session: dict | None = None) -> bytes:
         try:
-            return base64.b64decode(json.loads(response_bytes)['licenseData'][0])
-        except Exception as exc:
-            raise RuntimeError(f'DirecTV Stream: FairPlay license refused: {response_bytes[:200]!r}') from exc
+            key = super().process_fairplay_license_response(response_bytes, session)
+        except Exception:  # noqa: BLE001 - not the JSON a license comes in
+            key = response_bytes
+        if key is response_bytes:
+            raise RuntimeError(f'DirecTV Stream: FairPlay license refused: {response_bytes[:200]!r}')
+        return key
 
     # ── DRM / license support ────────────────────────────────────────────────
 

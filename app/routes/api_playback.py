@@ -870,15 +870,14 @@ def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
 
     fairplay_info = None
     if fairplay and ch.source and ch.source_channel_id:
-        from ..scrapers.registry import get as _get_scraper
-        fp_cls = _get_scraper(ch.source.name)
+        fp_cls = registry.get(ch.source.name)
         if fp_cls and getattr(fp_cls, 'fairplay_enabled', False) and fp_cls.fairplay_supported_for(ch):
-            from flask import request as _freq
             from urllib.parse import quote as _quote
-            _base = _freq.host_url.rstrip('/')
+            from .play import _persist_fairplay_updates
+            _base = request.host_url.rstrip('/')
             _enc = _quote(ch.source_channel_id, safe='')
             playback_mode = stream_type = 'hls'
-            if fairplay != 'proxy':
+            if fairplay == 'direct':
                 # The service's own manifest, license and certificate URLs, for the player
                 # to use itself.
                 fp_scraper = fp_cls(config=ch.source.config or {})
@@ -889,11 +888,7 @@ def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
                     logger.warning('[fairplay] resolve failed source=%s channel=%s: %s',
                                    ch.source.name, ch.source_channel_id, exc)
                 finally:
-                    try:
-                        persist_source_config_updates(ch.source_id, fp_scraper._pending_config_updates, wait=False)
-                        persist_source_cache_updates(ch.source_id, fp_scraper._pending_cache_updates, wait=False)
-                    except Exception as exc:  # noqa: BLE001 - cache persistence never breaks playback
-                        logger.warning('[fairplay] failed to persist updates for %s: %s', ch.source.name, exc)
+                    _persist_fairplay_updates(fp_scraper, ch, ch.source.name)
                 if fp_session and fp_session.get('manifest') and fp_session.get('license_url'):
                     fairplay_info = fp_cls.fairplay_direct(
                         fp_session, {**(ch.source.config or {}), **fp_scraper.cache}, ch.source_channel_id)
@@ -930,8 +925,9 @@ def preview_channel(channel_id):
     ch = Channel.query.get_or_404(channel_id)
     now = datetime.now(timezone.utc)
     fast_mode = request.args.get('detect', '1') == '0'
-    info = _get_playback_info(ch, fast_mode=fast_mode, browser=True,
-                              fairplay={'1': 'proxy', 'proxy': 'proxy', 'direct': 'direct'}.get(request.args.get('fairplay') or '', False))
+    # fairplay=1 or proxy: this server's FairPlay URLs. fairplay=direct: the service's own.
+    fairplay = {'1': 'proxy', 'proxy': 'proxy', 'direct': 'direct'}.get(request.args.get('fairplay') or '', False)
+    info = _get_playback_info(ch, fast_mode=fast_mode, browser=True, fairplay=fairplay)
     stream_type = info['stream_type']
     preview_url = info['preview_url']
     play_url = info['play_url']

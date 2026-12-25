@@ -753,7 +753,7 @@ class AmazonPrimeFreeScraper(BaseScraper):
         # The request body carries this session's envelope and handoff token beside the SPC.
         info = super().fairplay_direct(session, config, channel_id)
         body, _ = cls.prepare_fairplay_license_request(
-            b'{"licenseChallenge":"{CHA-B64}"}', config, session, channel_id)
+            base64.b64decode(info['req_data']), config, session, channel_id)
         info['req_data'] = base64.b64encode(body).decode('ascii')
         return info
 

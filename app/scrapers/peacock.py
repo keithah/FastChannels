@@ -225,7 +225,7 @@ class PeacockScraper(BaseScraper):
     license_url = f'{OVP}/drm/widevine/acquirelicense'  # truthy marker; get_license_url() below is the real one
     # FairPlay HLS: the playout's "FPS"/"HLS" capability, as Peacock's own web
     # SDK asks for on Safari (cvsdk 20.0.2-5: body spc=<b64>&assetId=<skd host>,
-    # form-encoded and signed; answer {"ckc": <b64>}). Not yet tried on an account.
+    # form-encoded and signed; answer {"ckc": <b64>}).
     fairplay_enabled = True
     fairplay_fields = {
         'req_data': base64.b64encode(b'spc={CHA-B64U}&assetId={SKD-HOST}').decode('ascii'),

@@ -1219,28 +1219,6 @@ class ParamountScraper(BaseScraper):
                 'inputstream.adaptive.license_key': (
                     f'{base_url}/play/paramount/license?channel_id={quote(source_channel_id, safe="")}||R{{SSM}}|')}
 
-    @staticmethod
-    def _fairplay_skd_uri(manifest_url: str, headers: dict) -> str:
-        """Follow one or two HLS playlist hops to the FairPlay skd:// key URI."""
-        from urllib.parse import urljoin
-        current = manifest_url
-        for _ in range(3):
-            r = requests.get(current, headers=headers, timeout=20)
-            r.raise_for_status()
-            text = r.text or ''
-            m = re.search(r'URI="(skd://[^"]+)"', text)
-            if m:
-                return m.group(1)
-            nxt = None
-            for line in text.splitlines():
-                line = line.strip()
-                if line and not line.startswith('#'):
-                    nxt = line
-                    break
-            if not nxt:
-                break
-            current = urljoin(current, nxt)
-        raise RuntimeError('Paramount+: FairPlay manifest has no skd:// key')
 
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         if not (raw_url or '').startswith(CHANNEL_SCHEME):
@@ -1259,7 +1237,9 @@ class ParamountScraper(BaseScraper):
             if not token or not manifest:
                 raise ParamountAuthError('Paramount+: this channel isn\'t available to this account')
             auth = f'Bearer {token}'
-            skd = self._fairplay_skd_uri(manifest, {'User-Agent': _SAFARI_UA})
+            skd = self.hls_skd_uri(manifest, {'User-Agent': _SAFARI_UA})
+            if not skd:
+                raise RuntimeError('Paramount+: FairPlay manifest has no skd:// key')
             session = {
                 'manifest': manifest,
                 'license_url': 'https://' + skd[len('skd://'):],

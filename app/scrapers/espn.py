@@ -1346,7 +1346,6 @@ class ESPNScraper(BaseScraper):
             return {
                 'manifest': minted['manifest_url'],
                 'license_url': _FAIRPLAY_EVENT_LICENSE_URL if event else _FAIRPLAY_LICENSE_URL,
-                'certificate_url': _FAIRPLAY_CERT_URL,
                 'license_headers': {
                     **_BAM_HEADERS,
                     'Content-Type': 'application/octet-stream',

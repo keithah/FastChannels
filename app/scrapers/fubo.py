@@ -23,7 +23,6 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
 try:
@@ -52,7 +51,7 @@ _EPG_HOURS    = 6              # hours per EPG request window
 _EPG_DAYS     = 7              # days of EPG to fetch
 _DASH_TTL     = 6 * 60 * 60    # Irdeto drm.token JWT is valid ~24h; refresh well before expiry
 _RICH_EPG_HOURS = 24           # metadata enrichment window
-# Fubo's web player default for Irdeto FairPlay (its K$5 table, used in Safari).
+# The Irdeto FairPlay certificate Fubo's web player falls back to.
 _FAIRPLAY_CERT_URL = 'https://irdeto.fubo.tv/licenseServer/streaming/v1/FuboTV/getcertificate?applicationId=live'
 
 # Play-time resolve() forces one real login to rule out a stale entitlement on a
@@ -691,9 +690,9 @@ class FuboScraper(BaseScraper):
         """The asset record for a channel's DRM variant: CENC DASH, or with fairplay
         the FairPlay HLS one, asked for the way Fubo's web player does in Safari."""
         self._ensure_auth()
-        headers = {**self._api_headers, 'x-supported-streaming-protocols': 'hls,dash'}
+        headers = {**self._api_headers, 'x-supported-streaming-protocols': 'hls' if fairplay else 'hls,dash'}
         if fairplay:
-            headers.update({'x-supported-streaming-protocols': 'hls', 'x-drm-scheme': 'fairplay'})
+            headers['x-drm-scheme'] = 'fairplay'
         r = self._cffi_request(
             'GET', _ASSET_URL,
             params={'channelId': cid, 'type': 'live'},
@@ -767,33 +766,10 @@ class FuboScraper(BaseScraper):
         return challenge, headers
 
     # ── FairPlay (HLS) ────────────────────────────────────────────────────────
-    # From Fubo's web player (www.fubo.tv/assets, 2026-12-25): Safari sends
+    # As Fubo's web player does it: Safari sends
     # X-Supported-Streaming-Protocols: hls and X-DRM-Scheme: fairplay; the license
     # URL is the playlist's skd:// key URI as https://, on irdeto.fubo.tv, with the
     # asset's drm.token as ls_session; the body is the raw SPC, the answer the raw CKC.
-
-    @staticmethod
-    def _fairplay_skd_uri(manifest_url: str) -> str:
-        """Follow one or two HLS playlist hops to the FairPlay skd:// key URI, '' if
-        there is none. A child URL without the Akamai token takes the manifest's."""
-        hdnts = (parse_qs(urlsplit(manifest_url).query).get('hdnts') or [''])[0]
-        headers = {'User-Agent': _DEFAULT_HEADERS['user-agent']}
-        current = manifest_url
-        for _ in range(3):
-            r = requests.get(current, headers=headers, timeout=15)
-            r.raise_for_status()
-            text = r.text or ''
-            m = re.search(r'URI="(skd://[^"]+)"', text)
-            if m:
-                return m.group(1)
-            nxt = next((ln.strip() for ln in text.splitlines()
-                        if ln.strip() and not ln.startswith('#')), None)
-            if not nxt:
-                break
-            current = urljoin(current, nxt)
-            if hdnts and 'hdnts=' not in current:
-                current += ('&' if '?' in current else '?') + f'hdnts={hdnts}'
-        return ''
 
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         cid = raw_url.removeprefix('fubo://')
@@ -808,7 +784,9 @@ class FuboScraper(BaseScraper):
             if not manifest or not token or provider != 'irdeto' or '.m3u8' not in manifest:
                 return None
             try:
-                skd = self._fairplay_skd_uri(manifest)
+                # A child playlist without the Akamai token takes the manifest's.
+                skd = self.hls_skd_uri(manifest, {'User-Agent': _DEFAULT_HEADERS['user-agent']},
+                                       timeout=15, carry_param='hdnts')
             except requests.RequestException:
                 skd = ''  # some CDNs only serve the child playlists to the player
             if skd:
@@ -823,7 +801,7 @@ class FuboScraper(BaseScraper):
             if 'ls_session=' not in license_url:
                 license_url += ('&' if '?' in license_url else '?') + f'ls_session={token}'
             return {'manifest': manifest, 'license_url': license_url,
-                    'certificate_url': drm.get('certificateUrl') or _FAIRPLAY_CERT_URL,
+                    'certificate_url': drm.get('certificateUrl'),
                     'license_headers': {'Authorization': f'Bearer {token}',
                                         'Content-Type': 'application/octet-stream',
                                         'Origin': 'https://www.fubo.tv',
