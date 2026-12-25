@@ -141,6 +141,15 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
     stream_audit_enabled = True
     license_url = LICENSE_BASE
     all_channels_require_drm_bridge = True
+    # Bolt's FairPlay exchange, as hbomax: a JSON body carrying the SPC, and the CKC
+    # base64 in the answer's `ckc`.
+    fairplay_enabled = True
+    fairplay_fields = {
+        'req_data': base64.b64encode(b'{"assetId":"{SKD-HOST}","spc":"{CHA-B64}"}').decode('ascii'),
+        'license_headers': {'Content-Type': 'application/json'},
+    }
+    fairplay_unwrapper = 'json,base64'
+    fairplay_unwrapper_params = {'path_data': 'ckc'}
 
     def __init__(self, config: dict | None = None):
         super().__init__(config)
@@ -209,6 +218,17 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
                     return cached['url']
             elif time.time() - float(cached.get('at') or 0) < _STREAM_REUSE_SECONDS:
                 return cached['url']
+        body = self._play(cid)
+        url = body['manifest']['url']
+        license_url = ((((body.get('drm') or {}).get('schemes') or {}).get('widevine')) or {}).get('licenseUrl')
+        streams = dict(self.cache.get('cnn_streams') or {})
+        streams[cid] = {'license': license_url, 'url': url, 'at': time.time()}
+        self._update_cache('cnn_streams', streams)
+        logger.info('[cnn_tve] new stream session for %s (%s)', CHANNELS[cid]['name'], url.split('/')[2])
+        return url
+
+    def _play(self, cid: str, fairplay: bool = False) -> dict:
+        """A new Bolt playback session for the channel: playbackInfo's answer."""
         media_token = self._media_token(cid)
         for attempt in (0, 1):
             bolt = self._bolt(force=bool(attempt))
@@ -226,22 +246,34 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
             if not r.ok:
                 raise TVEAuthError(f'CNN TVE: CNN refused the TV-provider token: HTTP {r.status_code} {_bolt_error(r)}')
             state = _merge_state(state, r.headers.get('x-wbd-session-state'))
-            r = self._bolt_post(bolt, '/any/playback/v1/playbackInfo', self._playback_body(bolt, cid), state)
+            r = self._bolt_post(bolt, '/any/playback/v1/playbackInfo', self._playback_body(bolt, cid, fairplay),
+                                state, _IOS_HEADERS(bolt['device_id']) if fairplay else None)
             if _bolt_token_rejected(r) and not attempt:
                 continue
             break
         body = _json(r)
         if r.status_code == 403 and 'missingpackage' in _bolt_error(r):
             raise TVENotAuthorizedError(f'CNN TVE: your TV provider doesn\'t include {CHANNELS[cid]["name"]}.')
-        url = (body.get('manifest') or {}).get('url')
-        if not r.ok or not url:
+        if not r.ok or not (body.get('manifest') or {}).get('url'):
             raise RuntimeError(f'CNN TVE: no stream for {CHANNELS[cid]["name"]}: HTTP {r.status_code} {_bolt_error(r)}')
-        license_url = ((((body.get('drm') or {}).get('schemes') or {}).get('widevine')) or {}).get('licenseUrl')
-        streams = dict(self.cache.get('cnn_streams') or {})
-        streams[cid] = {'license': license_url, 'url': url, 'at': time.time()}
-        self._update_cache('cnn_streams', streams)
-        logger.info('[cnn_tve] new stream session for %s (%s)', CHANNELS[cid]['name'], url.split('/')[2])
-        return url
+        return body
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        cid = raw_url[len(SCHEME):] if (raw_url or '').startswith(SCHEME) else ''
+        if cid not in CHANNELS:
+            return None
+
+        def mint():
+            body = self._play(cid, fairplay=True)
+            scheme = (((body.get('drm') or {}).get('schemes') or {}).get('fairplay')) or {}
+            if not scheme.get('licenseUrl'):
+                raise RuntimeError(f'CNN TVE: no FairPlay stream for {CHANNELS[cid]["name"]}')
+            return {'manifest': body['manifest']['url'], 'license_url': scheme['licenseUrl'],
+                    'certificate_url': scheme.get('certificateUrl') or '',
+                    'license_headers': {'Content-Type': 'application/json',
+                                        'Origin': SITE, 'Referer': SITE + '/'}}
+
+        return self.fairplay_cached(f'cnn_tve:{cid}', mint)
 
     def forget_stream(self, raw_url: str) -> None:
         """Drop a tune's cached manifest URL (the CDN refused it), so the next
@@ -251,8 +283,8 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
         if streams.pop(cid, None) is not None:
             self._update_cache('cnn_streams', streams)
 
-    def _playback_body(self, bolt: dict, cid: str) -> dict:
-        return {
+    def _playback_body(self, bolt: dict, cid: str, fairplay: bool = False) -> dict:
+        body = {
             'appBundle': 'cnn', 'consumptionType': 'streaming', 'editId': CHANNELS[cid]['edit_id'],
             'deviceInfo': {
                 'deviceId': bolt['device_id'], 'browser': {'name': 'Chrome', 'version': '141.0.0.0'},
@@ -270,6 +302,20 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
             'gdpr': False, 'firstPlay': False, 'userPreferences': {},
             'playbackSessionId': str(uuid.uuid4()), 'applicationSessionId': str(uuid.uuid4()),
         }
+        if fairplay:
+            # An iOS client, as hbomax: a web client is given FairPlay keys but a DASH manifest.
+            body['deviceInfo'].update({
+                'platform': 'IOS', 'deviceType': 'mobile', 'make': 'Apple', 'model': 'iPhone',
+                'browser': {'name': 'Safari', 'version': '18.0'}, 'os': {'name': 'iOS', 'version': '17'},
+                'player': {'sdk': {'name': 'Beam Player Mobile', 'version': _CLIENT_VERSION},
+                           'mediaEngine': {'name': 'GLUON_IOS', 'version': '11.1.0'},
+                           'playerView': {'height': 1080, 'width': 1920}},
+            })
+            body['capabilities'] = {
+                'manifests': {'formats': {'hls': {}}},
+                'contentProtection': {'contentDecryptionModules': [{'drmKeySystem': 'fairplay'}]},
+            }
+        return body
 
     # ── DRM license proxy wiring ─────────────────────────────────────────────
 
@@ -311,8 +357,9 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
         self._update_cache('cnn_bolt', bolt)
         return bolt
 
-    def _bolt_post(self, bolt: dict, path: str, body: dict, state: str = ''):
-        headers = {**self._bolt_headers(bolt['device_id']), 'Authorization': f'Bearer {bolt["token"]}'}
+    def _bolt_post(self, bolt: dict, path: str, body: dict, state: str = '', extra: dict | None = None):
+        headers = {**self._bolt_headers(bolt['device_id']), 'Authorization': f'Bearer {bolt["token"]}',
+                   **(extra or {})}
         if state:
             headers['x-wbd-session-state'] = state
         return self.session.post(BOLT + path, json=body, headers=headers, timeout=20)
@@ -395,6 +442,15 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
         from ..tve.signin_notice import mark_signin_needed
         mark_signin_needed(NETWORK_KEY, message)
         return TVEAuthError(message)
+
+
+def _IOS_HEADERS(device_id: str) -> dict:
+    return {
+        'User-Agent': ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 '
+                       '(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'),
+        'x-device-info': f'cnn/{_CLIENT_VERSION} (mobile/mobile; iOS/17; {device_id})',
+        'x-disco-client': f'IOS:17:cnn:{_CLIENT_VERSION}',
+    }
 
 
 def _merge_state(state: str, update: str | None) -> str:

@@ -158,6 +158,15 @@ GUIDE_QUERY_HASH = '77968072061d9178eb70d19c0c796275885aa06f70bed8170abf06482ec9
 GUIDE_COMPONENT_CONFIG_B64 = 'eyJ0eXBlIjoiVHZHdWlkZSIsImltcGxlbWVudGF0aW9uIjoibGl2ZUd1aWRlVHZHdWlkZSIsIm5hbWUiOiIiLCJhcHAiOiIifQ=='
 LEMONADE_LINEAR_URL = 'https://lemonade.nbc.com/v2/linear/'
 DRM_PROXY_LICENSE_URL = 'https://drmproxy.digitalsvc.apps.nbcuni.com/drm-proxy/license/widevine'
+# FairPlay (what nbc.com's player does in Safari): lemonade's `browser=safari`
+# answers HLS:CBCS, the same drm-proxy signs `.../license/fairplay` with
+# "<timestamp>fairplay", and the application certificate is the player
+# config's coreVideo.certificateUrl.
+DRM_PROXY_FAIRPLAY_URL = 'https://drmproxy.digitalsvc.apps.nbcuni.com/drm-proxy/license/fairplay'
+FAIRPLAY_CERT_URL = ('https://fairplay.nbcu.keyos.com/api/v4/getCertificate'
+                     '?certHash=5d0c43486754a93d65241531e705425f9fc6c8f0')
+# The drm-proxy refuses a signed URL somewhere between 5 and 10 minutes old.
+_FAIRPLAY_SESSION_TTL = 240
 
 ADOBE_BASE = 'https://sp.auth.adobe.com'
 REQUESTOR_ID = 'nbcentertainment'
@@ -533,6 +542,15 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
                                           # to registry.drm_capable_source_names(); the real
                                           # per-request signed URL comes from get_license_url().
     all_channels_require_drm_bridge = True
+    # KeyOS FairPlay, as the player's own license filter does it: a text body
+    # `spc=<base64 SPC>&assetId=<skd:// host>`, and the CKC base64 in the answer.
+    fairplay_enabled = True
+    fairplay_fields = {
+        'req_data': base64.b64encode(b'spc={CHA-B64}&assetId={SKD-HOST}').decode('ascii'),
+        'license_headers': {'Content-Type': 'text/plain'},
+    }
+    fairplay_unwrapper = 'base64'
+    fairplay_certificate_url = FAIRPLAY_CERT_URL
     config_schema = [
         ConfigField(
             'local_nbc_affiliate',
@@ -1028,6 +1046,33 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
         return raw_url
 
     def resolve(self, raw_url: str) -> str:
+        return self._playback_url(raw_url)
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        if not (raw_url or '').startswith(SCHEME):
+            return None
+        stream_access_name = raw_url[len(SCHEME):]
+
+        def mint():
+            manifest_url = self._playback_url(raw_url, fairplay=True)
+            if '.m3u8' not in manifest_url:
+                raise RuntimeError(f'NBC TVE: no FairPlay stream for {stream_access_name}.')
+            match = re.search(r'/channel\(([^)]+)\)/', manifest_url)
+            config = {
+                'nbc_page_config': self._discover_page_config(),
+                'nbc_playback': {stream_access_name: {'cdn_channel': match.group(1)}} if match else {},
+            }
+            return {
+                'manifest': manifest_url,
+                'license_url': self.get_license_url(config, stream_access_name, fairplay=True),
+                'certificate_url': FAIRPLAY_CERT_URL,
+                'license_headers': {'Content-Type': 'text/plain'},
+                'expires_at': time.time() + _FAIRPLAY_SESSION_TTL,
+            }
+
+        return self.fairplay_cached(f'nbc_tve:{stream_access_name}', mint)
+
+    def _playback_url(self, raw_url: str, fairplay: bool = False) -> str:
         if not raw_url.startswith(SCHEME):
             raise ValueError(f'Unsupported NBC TVE stream URL: {raw_url}')
         stream_access_name = raw_url[len(SCHEME):]
@@ -1049,7 +1094,7 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
 
         r = self.session.get(
             f'{LEMONADE_LINEAR_URL}{entry.station_id}',
-            params={'platform': 'web', 'browser': 'other'},
+            params={'platform': 'web', 'browser': 'safari' if fairplay else 'other'},
             headers={'Referer': 'https://www.nbc.com/', 'User-Agent': UA},
             timeout=20,
         )
@@ -1088,7 +1133,7 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
         return {'Content-Type': 'application/octet-stream'}
 
     @classmethod
-    def get_license_url(cls, config: dict, channel_id: str | None = None) -> str | None:
+    def get_license_url(cls, config: dict, channel_id: str | None = None, fairplay: bool = False) -> str | None:
         page_config = config.get('nbc_page_config') or {}
         drm_proxy_secret = page_config.get('drm_proxy_secret')
         if not drm_proxy_secret or not channel_id:
@@ -1098,10 +1143,10 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
         # channel_id keeps national feeds working if the cache is cold.
         key_id = ((config.get('nbc_playback') or {}).get(channel_id) or {}).get('cdn_channel') or channel_id
         timestamp_ms = int(time.time() * 1000)
-        secret_value = f'{timestamp_ms}widevine'
+        secret_value = f'{timestamp_ms}{"fairplay" if fairplay else "widevine"}'
         signature = hmac.new(drm_proxy_secret.encode(), secret_value.encode(), hashlib.sha256).hexdigest()
         return (
-            f'{DRM_PROXY_LICENSE_URL}?time={timestamp_ms}&hash={signature}'
+            f'{DRM_PROXY_FAIRPLAY_URL if fairplay else DRM_PROXY_LICENSE_URL}?time={timestamp_ms}&hash={signature}'
             f'&device=web&keyId={quote(key_id, safe="")}'
         )
 
