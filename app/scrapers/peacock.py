@@ -39,6 +39,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
@@ -222,6 +223,19 @@ class PeacockScraper(BaseScraper):
     added_in = '6.3.0'
     account_signup = 'otp'
     license_url = f'{OVP}/drm/widevine/acquirelicense'  # truthy marker; get_license_url() below is the real one
+    # FairPlay HLS: the playout's "FPS"/"HLS" capability, as Peacock's own web
+    # SDK asks for on Safari (cvsdk 20.0.2-5: body spc=<b64>&assetId=<skd host>,
+    # form-encoded and signed; answer {"ckc": <b64>}).
+    fairplay_enabled = True
+    fairplay_fields = {
+        'req_data': base64.b64encode(b'spc={CHA-B64U}&assetId={SKD-HOST}').decode('ascii'),
+        'license_headers': {'Content-Type': 'application/x-www-form-urlencoded'},
+    }
+    # The license request is signed over its body (x-sky-signature), so only the proxy makes it.
+    fairplay_direct_supported = False
+    fairplay_unwrapper = 'json,base64'
+    fairplay_unwrapper_params = {'path_data': 'ckc'}
+    fairplay_certificate_url = f'{OVP}/drm/certificate/fairplay.cer'
 
     config_schema = [
         ConfigField('email', 'Email', placeholder='you@example.com'),
@@ -589,8 +603,8 @@ class PeacockScraper(BaseScraper):
                               f'its stream is not up (manifest HTTP {status})')
         raise _EventNotUp(f'Peacock: event stream is not up (manifest HTTP {status})')
 
-    def resolve(self, raw_url: str) -> str:
-        channel_id = (raw_url or '').removeprefix(SCHEME)
+    def _playout(self, channel_id: str, fairplay: bool = False) -> tuple[str, dict]:
+        """Mint a playout. Returns (manifest URL, the playout's protection block)."""
         # Scrapes are hours apart but the userToken lives ~hours; refresh here
         # too or playout 400s with OVP_00007 "Expired OTT user token".
         self.pre_run_setup()
@@ -602,7 +616,7 @@ class PeacockScraper(BaseScraper):
             body = json.dumps({
                 'contentId': f'PCKSLE:{event_id}:{pvid}',
                 'providerVariantId': pvid,
-                'device': self._playout_device(),
+                'device': self._playout_device(fairplay),
                 'client': {'thirdParties': [], 'variantCapable': True},
                 'parentalControlPin': '',
                 'personaParentalControlRating': '9',
@@ -613,7 +627,7 @@ class PeacockScraper(BaseScraper):
         else:
             body = json.dumps({
                 'serviceKey': channel_id,
-                'device': self._playout_device(),
+                'device': self._playout_device(fairplay),
                 'client': {'thirdParties': [], 'variantCapable': True},
                 'parentalControlPin': '',
                 'personaParentalControlRating': '9',
@@ -640,7 +654,7 @@ class PeacockScraper(BaseScraper):
         endpoints = asset.get('endpoints') or []
         if not endpoints:
             raise RuntimeError('Peacock: playout returned no endpoints')
-        mpd_url = endpoints[0]['url']
+        url = endpoints[0]['url']
         # PT4H is advertised on some channels (e.g. Dateline 24/7) but 400s at
         # every CDN on others (e.g. SNL Vault) — the rolling buffer isn't
         # actually provisioned at that duration there, confirmed live
@@ -649,11 +663,15 @@ class PeacockScraper(BaseScraper):
         variants = (asset.get('streamVariants') or [{}])[0].get('dvrWindowDuration') or {}
         for key in ('PT2H', 'PT4H', 'PT2M'):
             if key in variants:
-                mpd_url = mpd_url.replace('$dvrWindowDuration$', variants[key]['value'])
+                url = url.replace('$dvrWindowDuration$', variants[key]['value'])
                 break
         if channel_id.startswith(EVENT_CHANNEL_PREFIX):
-            self._check_event_manifest(channel_id, mpd_url)
-        protection = j.get('protection') or {}
+            self._check_event_manifest(channel_id, url)
+        return url, j.get('protection') or {}
+
+    def resolve(self, raw_url: str) -> str:
+        channel_id = (raw_url or '').removeprefix(SCHEME)
+        mpd_url, protection = self._playout(channel_id)
         licence_token = protection.get('licenceToken')
         if licence_token:
             dash_cache = dict(self.cache.get('dash_cache') or {})
@@ -666,12 +684,47 @@ class PeacockScraper(BaseScraper):
         logger.info('[peacock] resolved channel=%s protection=%s', channel_id, protection.get('type'))
         return mpd_url
 
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        channel_id = (raw_url or '').removeprefix(SCHEME)
+
+        def mint():
+            manifest, protection = self._playout(channel_id, fairplay=True)
+            token = protection.get('licenceToken')
+            license_url = protection.get('licenceAcquisitionUrl') or (
+                f'{OVP}/drm/fairplay/acquirelicense?bt={token}' if token else '')
+            if protection.get('type') != 'FPS' or not license_url:
+                raise RuntimeError(f'Peacock: no FairPlay stream for {channel_id} '
+                                   f'(protection={protection.get("type")})')
+            u = urlsplit(license_url)
+            return {'manifest': manifest, 'license_url': license_url,
+                    'certificate_url': f'{u.scheme}://{u.netloc}/drm/certificate/fairplay.cer'}
+
+        return self.fairplay_cached(f'peacock:{channel_id}', mint)
+
+    @classmethod
+    def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
+                                         channel_id: str | None = None) -> tuple[bytes, dict]:
+        # Peacock takes the SPC as base64 with -/_ for +//, the asset id URL-encoded.
+        fields = dict(part.partition('=')[::2] for part in body.decode('ascii').split('&'))
+        spc = unquote(fields.get('spc', '')).replace('+', '-').replace('/', '_')
+        body = f'spc={spc}&assetId={quote(unquote(fields.get("assetId", "")), safe="")}'.encode()
+        u = urlsplit(session['license_url'])
+        headers = {
+            **BASE_SKYOTT, 'User-Agent': UA, 'X-SkyOTT-UserToken': config.get('user_token') or '',
+            'Content-Type': 'application/x-www-form-urlencoded', 'Accept': '*/*',
+        }
+        headers['x-sky-signature'] = sky_signature('POST', u.path, u.query, headers, body)
+        return body, headers
+
     @staticmethod
-    def _playout_device() -> dict:
+    def _playout_device(fairplay: bool = False) -> dict:
+        protection, transport = ('FPS', 'HLS') if fairplay else ('WIDEVINE', 'DASH')
         return {
             'capabilities': [
-                {'protection': 'WIDEVINE', 'transport': 'DASH', 'vcodec': 'H264', 'container': 'ISOBMFF', 'acodec': 'AAC'},
-                {'protection': 'NONE', 'transport': 'DASH', 'vcodec': 'H264', 'container': 'ISOBMFF', 'acodec': 'AAC'},
+                {'protection': protection, 'transport': transport, 'vcodec': 'H264', 'container': 'ISOBMFF', 'acodec': 'AAC'},
+                {'protection': 'NONE', 'transport': transport, 'vcodec': 'H264', 'container': 'ISOBMFF', 'acodec': 'AAC'},
             ],
             'type': 'TABLET', 'platform': 'ANDROID', 'model': 'SM-T550', 'hdcpEnabled': False,
             'drmDeviceId': 'UNKNOWN', 'maxVideoFormat': 'HD', 'supportedColourSpaces': ['SDR'],

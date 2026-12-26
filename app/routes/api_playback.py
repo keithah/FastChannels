@@ -493,7 +493,7 @@ def inspect_channel(channel_id):
         return jsonify({'status': 'error', 'detail': str(e)})
 
 
-def _get_playback_info(ch, fast_mode=True, browser=False):
+def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
     """
     Resolve playback URLs and mode for a channel.
     Returns dict: stream_type, preview_url, play_url, playback_mode, license_url,
@@ -868,6 +868,38 @@ def _get_playback_info(ch, fast_mode=True, browser=False):
         license_url = None
         needs_detection = is_fc_player_bridge = False
 
+    fairplay_info = None
+    if fairplay and ch.source and ch.source_channel_id:
+        fp_cls = registry.get(ch.source.name)
+        if fp_cls and getattr(fp_cls, 'fairplay_enabled', False) and fp_cls.fairplay_supported_for(ch):
+            from urllib.parse import quote as _quote
+            from .play import _persist_fairplay_updates
+            _base = request.host_url.rstrip('/')
+            _enc = _quote(ch.source_channel_id, safe='')
+            playback_mode = stream_type = 'hls'
+            if fairplay == 'direct' and fp_cls.fairplay_direct_supported:
+                # The service's own manifest, license and certificate URLs, for the player
+                # to use itself.
+                fp_scraper = fp_cls(config=ch.source.config or {})
+                fp_session = None
+                try:
+                    fp_session = fp_scraper.resolve_fairplay(ch.stream_url)
+                except Exception as exc:  # noqa: BLE001 - reported as no FairPlay stream
+                    logger.warning('[fairplay] resolve failed source=%s channel=%s: %s',
+                                   ch.source.name, ch.source_channel_id, exc)
+                finally:
+                    _persist_fairplay_updates(fp_scraper, ch, ch.source.name)
+                if fp_session and fp_session.get('manifest') and fp_session.get('license_url'):
+                    fairplay_info = fp_cls.fairplay_direct(
+                        fp_session, {**(ch.source.config or {}), **fp_scraper.cache}, ch.source_channel_id)
+                    if fairplay_info:
+                        preview_url = play_url = fp_session['manifest']
+                        license_url = fairplay_info.pop('license_url')
+            if not fairplay_info:
+                preview_url = play_url = f'/play/{ch.source.name}/{_enc}/fairplay.m3u8'
+                license_url = f'{_base}/play/{ch.source.name}/fairplay/license?channel_id={_enc}'
+                fairplay_info = fp_cls.fairplay_preview(_base, ch.source_channel_id)
+
     return {
         'capture_only': capture_only,
         'stream_type': stream_type,
@@ -877,6 +909,7 @@ def _get_playback_info(ch, fast_mode=True, browser=False):
         'license_url': license_url,
         'needs_detection': needs_detection,
         'is_fc_player_bridge': is_fc_player_bridge,
+        'fairplay': fairplay_info,
     }
 
 
@@ -892,13 +925,16 @@ def preview_channel(channel_id):
     ch = Channel.query.get_or_404(channel_id)
     now = datetime.now(timezone.utc)
     fast_mode = request.args.get('detect', '1') == '0'
-    info = _get_playback_info(ch, fast_mode=fast_mode, browser=True)
+    # fairplay=1 or proxy: this server's FairPlay URLs. fairplay=direct: the service's own.
+    fairplay = {'1': 'proxy', 'proxy': 'proxy', 'direct': 'direct'}.get(request.args.get('fairplay') or '', False)
+    info = _get_playback_info(ch, fast_mode=fast_mode, browser=True, fairplay=fairplay)
     stream_type = info['stream_type']
     preview_url = info['preview_url']
     play_url = info['play_url']
     playback_mode = info['playback_mode']
     license_url = info['license_url']
     needs_detection = info['needs_detection']
+    fairplay_info = info.get('fairplay') or {}
 
     current_program = (
         Program.query
@@ -983,6 +1019,7 @@ def preview_channel(channel_id):
             'description': ch.description,
             'license_url': license_url,
             'requires_drm_bridge': bool(ch.requires_drm_bridge),
+            **fairplay_info,
         },
         'current_program': _program_dict(current_program),
         'next_program': _program_dict(next_program),

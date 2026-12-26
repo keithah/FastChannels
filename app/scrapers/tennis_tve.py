@@ -24,6 +24,11 @@ Key facts established by probing:
 - The free channels (content payment "Free": Tennis Channel 2, Pickleball TV)
   skip Adobe and check-access: POST access/dash with no code returns the
   same {stream, drmToken}.
+- access/hls instead of access/dash returns the FairPlay HLS stream (skd://
+  key) and the same kind of token. KeyOS's FairPlay server wants the body
+  spc=<base64 SPC, not URL-encoded> and the token in x-keyos-authorization,
+  and answers the CKC in base64. Its certificate is named by the token's
+  RSAPubKeyId. The token lasts two minutes. Played on a Mac (Tennis Channel 2).
 - Channel list + guide: /api/v3/epg-channels/ (one per 24/7 feed, each with
   its currentlyPlaying content) and /api/v3/epg-channels/<id>/assets, public.
 
@@ -58,6 +63,8 @@ NETWORK_KEY = 'tennis'
 DOMAIN_NAME = 'www.tennischannel.com'
 REDIRECT_URL = f'{SITE}/en-us/page/home?fromMvpd=1'
 _LICENSE_URL = 'https://widevine.keyos.com/api/v4/getLicense'
+_FAIRPLAY_LICENSE_URL = 'https://fairplay.keyos.com/api/v4/getLicense'
+_FAIRPLAY_CERT_URL = 'https://fp-keyos.licensekeyserver.com/cert/{}.der'
 # Fallbacks for when the site config can't be read.
 _DEFAULT_CONTENT = '1641153'
 _DEFAULT_EPG_CHANNEL = '893'
@@ -113,6 +120,12 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
     stream_audit_enabled = True
     license_url = _LICENSE_URL
     all_channels_require_drm_bridge = True
+    fairplay_enabled = True
+    fairplay_fields = {
+        'req_data': base64.b64encode(b'spc={CHA-B64}').decode('ascii'),
+        'license_headers': {'Content-Type': 'application/x-www-form-urlencoded'},
+    }
+    fairplay_unwrapper = 'base64'
 
     def __init__(self, config: dict | None = None):
         super().__init__(config)
@@ -224,30 +237,57 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
         return raw_url
 
     def resolve(self, raw_url: str) -> str:
-        if not raw_url.startswith(SCHEME):
-            raise ValueError(f'Unsupported Tennis Channel stream URL: {raw_url}')
-        path, _, query = raw_url[len(SCHEME):].partition('?')
-        epg, _, content = path.partition('/')
-        if not epg or not content:
-            raise ValueError(f'Unsupported Tennis Channel stream URL: {raw_url}')
+        epg, content, free = self._parse(raw_url)
         streams = dict(self.cache.get('tennis_streams') or {})
         cached = streams.get(epg)
         if cached and cached.get('content') == content and float(cached.get('exp') or 0) - time.time() > _STREAM_MIN_LIFE:
             return cached['stream']
+        streams[epg] = {'content': content, **self._access('dash', content, free)}
+        self._update_cache('tennis_streams', streams)
+        return streams[epg]['stream']
+
+    @staticmethod
+    def _parse(raw_url: str) -> tuple[str, str, bool]:
+        """(epg channel, content id, free) from a tennis-tve:// URL."""
+        path, _, query = raw_url[len(SCHEME):].partition('?') if raw_url.startswith(SCHEME) else ('', '', '')
+        epg, _, content = path.partition('/')
+        if not epg or not content:
+            raise ValueError(f'Unsupported Tennis Channel stream URL: {raw_url}')
+        return epg, content, 'free=1' in query
+
+    def _access(self, kind: str, content: str, free: bool) -> dict:
+        """The site's stream-access call for 'dash' or 'hls' → {stream, drm_token, exp}."""
         # The free feeds need no code; an empty body keeps Akamai from 400ing the POST.
-        params = {} if 'free=1' in query else {'authorization_code': self._access_code(content, self._media_token())}
-        r = self.session.post(f'{SITE}/api/v3/contents/{content}/access/dash', params=params, data=b'',
+        params = {} if free else {'authorization_code': self._access_code(content, self._media_token())}
+        r = self.session.post(f'{SITE}/api/v3/contents/{content}/access/{kind}', params=params, data=b'',
                               timeout=20, headers={'Accept': 'application/json'})
         data = _json(r).get('data') or {}
         stream = data.get('stream')
-        drm_token = data.get('drmToken') or (data.get('multiDrm') or {}).get('token')
         if not r.ok or not stream:
             raise RuntimeError(f'Tennis Channel: stream access refused: HTTP {r.status_code} {_reason(r)}')
         m = re.search(r'hdnea=exp=(\d+)', stream)
-        streams[epg] = {'content': content, 'stream': stream, 'drm_token': drm_token,
-                        'exp': int(m.group(1)) if m else time.time() + 60}
-        self._update_cache('tennis_streams', streams)
-        return stream
+        return {'stream': stream, 'drm_token': data.get('drmToken') or (data.get('multiDrm') or {}).get('token'),
+                'exp': int(m.group(1)) if m else time.time() + 60}
+
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        epg, content, free = self._parse(raw_url or '')
+
+        def mint():
+            access = self._access('hls', content, free)
+            try:
+                key_id = re.search(rb'<RSAPubKeyId>(\w+)<', base64.b64decode(access['drm_token'] or '')).group(1)
+            except (AttributeError, ValueError):
+                raise RuntimeError('Tennis Channel: no usable DRM token for the FairPlay stream') from None
+            # The stream URL's token is the shorter-lived of the two (see _STREAM_MIN_LIFE).
+            return {'manifest': access['stream'], 'license_url': _FAIRPLAY_LICENSE_URL,
+                    'certificate_url': _FAIRPLAY_CERT_URL.format(key_id.decode()),
+                    'license_headers': {'User-Agent': UA, 'Origin': SITE, 'Referer': SITE + '/',
+                                        'x-keyos-authorization': access['drm_token']},
+                    'expires_at': access['exp'] - _STREAM_MIN_LIFE}
+
+        return self.fairplay_cached(f'tennis_tve:{epg}', mint)
 
     def _access_code(self, content: str, media_token: str) -> str:
         r = self.session.post(f'{SITE}/api/v3/contents/{content}/check-access', json={'type': 'mvpd'}, timeout=20,

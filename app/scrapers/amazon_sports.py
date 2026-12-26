@@ -1109,13 +1109,24 @@ class AmazonSportsScraper(AmazonPrimeFreeScraper, BaseScraper):
         return entry.get('pe')
 
     @classmethod
-    def _get_live_playback_resources(cls, config: dict, title_id: str, pe: str | None = None) -> dict | None:
+    def _get_live_playback_resources(cls, config: dict, title_id: str, pe: str | None = None,
+                                     fairplay: bool = False) -> dict | None:
         playback_id = cls._event(config, title_id).get('playback_id')
         if not playback_id:
             return None
         # Envelopes are keyed by channel; the parent would look one up by playback id.
         pe = pe or cls._channel_pe_for(config, title_id)
-        return super()._get_live_playback_resources(_with_account(config), playback_id, pe)
+        return super()._get_live_playback_resources(_with_account(config), playback_id, pe,
+                                                    fairplay=fairplay)
+
+    @classmethod
+    def get_fairplay_license_url(cls, config: dict, channel_id: str | None = None) -> str:
+        playback_id = cls._event(_with_account(config), channel_id).get('playback_id') if channel_id else None
+        return super().get_fairplay_license_url(_with_account(config), playback_id or channel_id)
+
+    @classmethod
+    def fairplay_license_headers(cls, config: dict) -> dict:
+        return super().fairplay_license_headers(_with_account(config))
 
     @classmethod
     def _get_session_handoff_token(cls, config: dict, channel_id: str) -> str | None:
@@ -1125,6 +1136,15 @@ class AmazonSportsScraper(AmazonPrimeFreeScraper, BaseScraper):
     def prepare_license_request(cls, challenge: bytes, config: dict, channel_id: str | None = None,
                                 sht: str | None = None) -> tuple[bytes, dict]:
         return super().prepare_license_request(challenge, _with_account(config), channel_id, sht)
+
+    fairplay_license_url = 'https://atv-ps.amazon.com/playback/drm/GetFairPlayLicense'
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        if not (raw_url or '').startswith('primefree://'):
+            return super().resolve_fairplay(raw_url)
+        group_id = raw_url[len('primefree://'):]
+        self._ensure_live_action(group_id)
+        return super().resolve_fairplay(raw_url)
 
     def resolve(self, raw_url: str) -> str:
         if not raw_url.startswith('primefree://'):

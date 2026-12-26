@@ -51,6 +51,8 @@ _EPG_HOURS    = 6              # hours per EPG request window
 _EPG_DAYS     = 7              # days of EPG to fetch
 _DASH_TTL     = 6 * 60 * 60    # Irdeto drm.token JWT is valid ~24h; refresh well before expiry
 _RICH_EPG_HOURS = 24           # metadata enrichment window
+# The Irdeto FairPlay certificate Fubo's web player falls back to.
+_FAIRPLAY_CERT_URL = 'https://irdeto.fubo.tv/licenseServer/streaming/v1/FuboTV/getcertificate?applicationId=live'
 
 # Play-time resolve() forces one real login to rule out a stale entitlement on a
 # 403 (see resolve()). Each play request builds a fresh FuboScraper instance, so
@@ -216,6 +218,14 @@ class FuboScraper(BaseScraper):
     # channels resolve_dash() actually confirms as DASH-capable (see below) get
     # routed through the bridge; get_license_url() returns None for the rest.
     license_url = 'https://irdeto.fubo.tv/licenseServer/widevine/v1/FuboTV/license'
+    # The Irdeto FairPlay exchange is the raw SPC in, the raw CKC out.
+    fairplay_enabled = True
+    fairplay_certificate_url = _FAIRPLAY_CERT_URL
+
+    @classmethod
+    def fairplay_supported_for(cls, ch) -> bool:
+        # Most Fubo channels are clear HLS; the audit/DRM probe flags the DRM ones.
+        return bool(getattr(ch, 'requires_drm_bridge', False))
 
     # Neither scrape-time response (lineup nor PAPI guide) says which channels are
     # DRM (checked field-by-field against 109 DRM / 50 clear, 2026-09-29), so new
@@ -675,6 +685,24 @@ class FuboScraper(BaseScraper):
             return None
         return entry
 
+    def _drm_asset(self, cid: str, fairplay: bool = False) -> dict:
+        """The asset record for a channel's DRM variant: CENC DASH, or with fairplay
+        the FairPlay HLS one, asked for the way Fubo's web player does in Safari."""
+        self._ensure_auth()
+        headers = {**self._api_headers, 'x-supported-streaming-protocols': 'hls' if fairplay else 'hls,dash'}
+        if fairplay:
+            headers['x-drm-scheme'] = 'fairplay'
+        r = self._cffi_request(
+            'GET', _ASSET_URL,
+            params={'channelId': cid, 'type': 'live'},
+            headers=headers,
+            timeout=15,
+        )
+        if not r.ok:
+            kind = 'FairPlay' if fairplay else 'DASH'
+            raise RuntimeError(f'Fubo {kind} resolve failed for channel {cid}: HTTP {r.status_code}')
+        return r.json()
+
     def resolve_dash(self, raw_url: str, *, allow_cached: bool = True) -> dict:
         """Resolve a Fubo channel to its CENC DASH+Widevine variant for browser EME
         playback. Returns {'mpd_url': str|None, 'license_url': str|None} — mpd_url is
@@ -686,17 +714,7 @@ class FuboScraper(BaseScraper):
             if cached:
                 return {'mpd_url': cached['mpd_url'], 'license_url': cached.get('license_url')}
 
-        self._ensure_auth()
-        headers = {**self._api_headers, 'x-supported-streaming-protocols': 'hls,dash'}
-        r = self._cffi_request(
-            'GET', _ASSET_URL,
-            params={'channelId': cid, 'type': 'live'},
-            headers=headers,
-            timeout=15,
-        )
-        if not r.ok:
-            raise RuntimeError(f'Fubo DASH resolve failed for channel {cid}: HTTP {r.status_code}')
-        data = r.json()
+        data = self._drm_asset(cid)
         stream = data.get('stream') or {}
         if (stream.get('packagingProtocol') or '').lower() != 'dash':
             # Not offered for this channel — genuinely not DRM (or DASH isn't
@@ -745,6 +763,47 @@ class FuboScraper(BaseScraper):
         if token:
             headers['Authorization'] = f'Bearer {token}'
         return challenge, headers
+
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+    # As Fubo's web player does it: Safari sends
+    # X-Supported-Streaming-Protocols: hls and X-DRM-Scheme: fairplay; the license
+    # URL is the playlist's skd:// key URI as https://, on irdeto.fubo.tv, with the
+    # asset's drm.token as ls_session; the body is the raw SPC, the answer the raw CKC.
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        cid = raw_url.removeprefix('fubo://')
+
+        def mint():
+            data = self._drm_asset(cid, fairplay=True)
+            stream = data.get('stream') or {}
+            drm = data.get('drm') or {}
+            manifest = stream.get('url') or ''
+            token = drm.get('token') or ''
+            provider = (drm.get('provider') or stream.get('drmProvider') or 'irdeto').lower()
+            if not manifest or not token or provider != 'irdeto' or '.m3u8' not in manifest:
+                return None
+            try:
+                skd = self.hls_skd_uri(manifest, {'User-Agent': _DEFAULT_HEADERS['user-agent']}, timeout=15)
+            except requests.RequestException:
+                skd = ''
+            if skd:
+                license_url = re.sub(r'(?i)//fubotv\.live\.ott\.irdeto\.com', '//irdeto.fubo.tv',
+                                     'https:' + skd[len('skd:'):])
+            elif drm.get('licenseUrl'):
+                # The asset's own license URL lacks the key id, which only the playlist's
+                # key URI has: the player fills it in.
+                license_url = drm['licenseUrl'] + '&keyId={SKD-PARAM:keyId}'
+            else:
+                return None
+            if 'ls_session=' not in license_url:
+                license_url += ('&' if '?' in license_url else '?') + f'ls_session={token}'
+            return {'manifest': manifest, 'license_url': license_url,
+                    'certificate_url': drm.get('certificateUrl'),
+                    'license_headers': {'Authorization': f'Bearer {token}',
+                                        'Origin': 'https://www.fubo.tv',
+                                        'Referer': 'https://www.fubo.tv/'}}
+
+        return self.fairplay_cached(f'fubo:{cid}', mint)
 
     # ── Internal ──────────────────────────────────────────────────────────────
 

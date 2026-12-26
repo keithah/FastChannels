@@ -2747,6 +2747,38 @@ async function saveExternalPlayerToggle() {
   }
 }
 
+async function saveExternalPlayerPlaylistUrl() {
+  const input = document.getElementById('external-player-playlist-url');
+  if (!input) return;
+  await saveSettings({ external_player_playlist_url: input.value.trim() }, 'external-player-status');
+}
+
+async function saveSourceBridge(select) {
+  const sourceId = select?.dataset?.sourceId;
+  if (!sourceId) return;
+  const status = document.getElementById('source-bridge-status-' + sourceId);
+  const previous = select.dataset.saved ?? '';
+  select.disabled = true;
+  if (status) status.textContent = 'Saving…';
+  try {
+    const response = await fetch(`/api/sources/${sourceId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bridge_method: select.value }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    select.dataset.saved = select.value;
+    if (status) { status.textContent = 'Saved'; setTimeout(() => { status.textContent = ''; }, 1200); }
+  } catch (e) {
+    select.value = previous;
+    if (status) { status.textContent = '✕ ' + e.message; setTimeout(() => { status.textContent = ''; }, 4000); }
+    console.error('Failed to save source bridge method:', e);
+  } finally {
+    select.disabled = false;
+  }
+}
+
 async function copyExternalPlayerToken() {
   const box = document.getElementById('external-player-token');
   if (!box || !box.value) return;

@@ -3545,6 +3545,142 @@ def license_certificate(source_name: str):
     abort(502)
 
 
+# ── FairPlay (HLS) DRM proxy ─────────────────────────────────────────────────
+
+def _persist_fairplay_updates(scraper, channel, label):
+    try:
+        if getattr(scraper, '_pending_config_updates', None):
+            persist_source_config_updates(channel.source_id, scraper._pending_config_updates, wait=False)
+        if getattr(scraper, '_pending_cache_updates', None):
+            persist_source_cache_updates(channel.source_id, scraper._pending_cache_updates, wait=False)
+    except Exception as exc:  # noqa: BLE001 - cache persistence never breaks playback
+        logger.warning('[fairplay] failed to persist updates for %s: %s', label, exc)
+
+
+def _fairplay_channel(source_name, raw_id):
+    return (Channel.query.join(Source)
+            .filter(Source.name == source_name, Channel.source_channel_id == raw_id).first())
+
+
+@play_bp.route('/play/<source_name>/<channel_id>/fairplay.m3u8')
+def fairplay_manifest(source_name: str, channel_id: str):
+    """Resolve a FairPlay HLS manifest and redirect the player to it."""
+    from urllib.parse import unquote as _unquote
+    raw_id = _unquote(channel_id)
+    scraper_cls = registry.get(source_name)
+    if not scraper_cls or not getattr(scraper_cls, 'fairplay_enabled', False):
+        abort(404)
+    channel = _fairplay_channel(source_name, raw_id)
+    if not channel:
+        abort(404)
+    if _channel_is_retired(channel):
+        return _gone_response()
+    scraper = scraper_cls(config=channel.source.config or {})
+    session = None
+    try:
+        session = scraper.resolve_fairplay(channel.stream_url)
+    except Exception as exc:  # noqa: BLE001 - report as unavailable, as play() does
+        logger.warning('[fairplay] resolve failed source=%s channel=%s: %s', source_name, raw_id, exc)
+    finally:
+        _persist_fairplay_updates(scraper, channel, f'{source_name}/{raw_id}')
+    if not session or not session.get('manifest'):
+        return _unavailable_response()
+    return redirect(session['manifest'], 302)
+
+
+@play_bp.route('/play/<source_name>/fairplay/certificate')
+def fairplay_certificate(source_name: str):
+    """Serve the FairPlay application certificate bytes to the player."""
+    import base64 as _b64
+    scraper_cls = registry.get(source_name)
+    if not scraper_cls or not getattr(scraper_cls, 'fairplay_enabled', False):
+        abort(404)
+    channel_id = request.args.get('channel_id') or ''
+    channel = _fairplay_channel(source_name, channel_id) if channel_id else None
+    if channel_id and not channel:
+        abort(404)
+    scraper = scraper_cls(config=(channel.source.config if channel else {}) or {})
+    session = None
+    try:
+        if channel:
+            session = scraper.resolve_fairplay(channel.stream_url)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[fairplay-cert] resolve failed source=%s channel=%s: %s', source_name, channel_id, exc)
+    finally:
+        if channel:
+            _persist_fairplay_updates(scraper, channel, f'{source_name}/{channel_id}')
+    cert = (session or {}).get('certificate') or ''
+    if cert:
+        try:
+            return Response(_b64.b64decode(cert), mimetype='application/octet-stream')
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('[fairplay-cert] bad cached certificate for %s: %s', source_name, exc)
+    cert_url = (session or {}).get('certificate_url') or getattr(scraper_cls, 'fairplay_certificate_url', '')
+    if cert_url:
+        try:
+            cert_headers = ((session or {}).get('certificate_headers')
+                            or getattr(scraper_cls, 'fairplay_certificate_headers', {}) or {})
+            r = _requests.get(cert_url, headers=cert_headers, timeout=15)
+            r.raise_for_status()
+            return Response(r.content, mimetype='application/octet-stream')
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('[fairplay-cert] fetch failed source=%s channel=%s: %s', source_name, channel_id, exc)
+            abort(502)
+    abort(404)
+
+
+@play_bp.route('/play/<source_name>/fairplay/license', methods=['POST'])
+def fairplay_license(source_name: str):
+    """Proxy a FairPlay license exchange, keeping upstream auth on the server."""
+    scraper_cls = registry.get(source_name)
+    if not scraper_cls or not getattr(scraper_cls, 'fairplay_enabled', False):
+        abort(404)
+    channel_id = request.args.get('channel_id') or ''
+    if not channel_id:
+        return jsonify({'error': 'channel_id is required'}), 400
+    channel = _fairplay_channel(source_name, channel_id)
+    if not channel:
+        abort(404)
+    body = request.get_data()
+    if not body:
+        abort(400)
+    if len(body) > 131072:
+        abort(413)
+    scraper = scraper_cls(config=channel.source.config or {})
+    session = None
+    try:
+        session = scraper.resolve_fairplay(channel.stream_url)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[fairplay-license] resolve failed source=%s channel=%s: %s', source_name, channel_id, exc)
+    finally:
+        _persist_fairplay_updates(scraper, channel, f'{source_name}/{channel_id}')
+    if not session or not session.get('license_url'):
+        return _unavailable_response()
+    if '{SKD-' in session['license_url']:
+        # Only the player can fill this in from the playlist's key URI: fairplay=direct.
+        logger.warning('[fairplay-license] %s channel=%s has a license URL only a player can complete',
+                       source_name, channel_id)
+        abort(502)
+    cfg = {**(channel.source.config or {}), **scraper.cache}
+    try:
+        upstream_body, headers = scraper_cls.prepare_fairplay_license_request(
+            body, cfg, session, channel_id=channel_id)
+        headers = dict(headers or {})
+        headers.setdefault('Content-Type', 'application/octet-stream')
+        r = _requests.post(session['license_url'], data=upstream_body, headers=headers, timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[fairplay-license] request failed source=%s channel=%s: %s', source_name, channel_id, exc)
+        abort(502)
+    if r.status_code >= 400:
+        logger.warning('[fairplay-license] %s channel=%s upstream HTTP %s (%.200s)',
+                       source_name, channel_id, r.status_code, r.content or b'')
+        abort(502)
+    try:
+        response_bytes = scraper_cls.process_fairplay_license_response(r.content, session)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('[fairplay-license] unwrap failed source=%s channel=%s: %s', source_name, channel_id, exc)
+        abort(502)
+    return Response(response_bytes, mimetype='application/octet-stream')
 
 
 @play_bp.route('/play/<source_name>/<channel_id>.m3u8')
@@ -4085,6 +4221,11 @@ def play_fc_player_bridge(source_name: str, channel_id: str):
     if not needs_bridge:
         return play(source_name, channel_id)
 
+    from ..drm_bridge import source_uses_player_bridge
+    if not source_uses_player_bridge(channel.source):
+        return Response('This channel is assigned to another bridge method in FastChannels.\n',
+                        status=409, mimetype='text/plain')
+
     from .. import fc_player_bridge
     from ..models import AppSettings
 
@@ -4149,45 +4290,109 @@ def play_fc_player_bridge(source_name: str, channel_id: str):
     return Response('', status=204)
 
 
+def _channel_needs_bridge(channel) -> bool:
+    """Whether a normal tune of this channel must go through a DRM bridge."""
+    from ..generators.m3u import _needs_prismcast_bridge
+    if _needs_prismcast_bridge(channel):
+        return True
+    if channel.source and channel.source.name == 'paramount':
+        from ..scrapers.paramount import channel_is_drm_event
+        return bool(channel_is_drm_event(channel))
+    return False
+
+
 def _drm_event_handoff(channel):
     """Send a tune of a Widevine match, listed with the normal channels, to
     whichever bridge is set up. Decided now because the format isn't known when
     the playlist is built."""
     from .. import capture, fc_player_bridge
+    from ..drm_bridge import PLAYER_METHODS, source_bridge_method, source_uses_bridge
     from ..generators.m3u import _ah4c_play_url
     from ..models import AppSettings
 
     settings = AppSettings.get()
     source_name = channel.source.name
     capturable = (settings.bridge_enabled and capture.is_active()
+                  and source_uses_bridge(channel.source, 'capture')
                   and source_name not in capture.INCOMPATIBLE_SOURCES
                   and channel.id not in capture.restricted_channel_ids())
     capture_url = f'/play/capture/{channel.id}.m3u8'
+
+    def _player_target(method: str):
+        if method == 'ah4c' and fc_player_bridge.ah4c_bridge_active(settings):
+            ah4c_url = (settings.effective_fc_player_bridge_ah4c_url() or '').strip().rstrip('/')
+            target = _ah4c_play_url(channel, ah4c_url)
+            if settings.ah4c_capture_fallover and capturable:
+                from ..ah4c_routing import claim_tuner
+                if not claim_tuner(ah4c_url, f'{source_name}:{channel.source_channel_id}'):
+                    target = capture_url
+            return target
+        if method == 'adbtuner' and fc_player_bridge.adbtuner_bridge_active(settings):
+            # ADBTuner's source list carries every match (with_drm_matches), and it
+            # re-reads that list when asked for a key it doesn't know yet.
+            from ..adbtuner import stream_url as _adbtuner_stream_url
+            from ..generators.m3u import _tvg_id
+            return _adbtuner_stream_url(settings.effective_adbtuner_url(), settings.adbtuner_list_id,
+                                        _tvg_id(channel))
+        if method == 'hdmi' and fc_player_bridge.hdmi_bridge_active(settings):
+            return f'/play/fc-player/{source_name}/{_url_quote(channel.source_channel_id, safe="")}.m3u8'
+        return None
+
+    def _capture_target():
+        return capture_url if capturable else None
+
+    def _prismcast_target():
+        if settings.bridge_enabled and settings.prismcast_capture_configured():
+            return f'/play/prismcast/{channel.id}.ts'
+        return None
+
+    def _charon_target():
+        if not (settings.bridge_enabled and settings.charon_capture_configured()):
+            return None
+        if not _channel_needs_bridge(channel):
+            return None
+        from ..generators.m3u import _prismcast_capturable
+        if not _prismcast_capturable(channel):
+            return None
+        from ..capture import SITE_SOURCES
+        if channel.source and channel.source.name in SITE_SOURCES:
+            return None
+        return f'/play/charon/{channel.id}.ts'
+
+    chosen = source_bridge_method(channel.source)
     target = None
-    if fc_player_bridge.ah4c_bridge_active(settings):
-        ah4c_url = (settings.effective_fc_player_bridge_ah4c_url() or '').strip().rstrip('/')
-        target = _ah4c_play_url(channel, ah4c_url)
-        if settings.ah4c_capture_fallover and capturable:
-            from ..ah4c_routing import claim_tuner
-            if not claim_tuner(ah4c_url, f'{source_name}:{channel.source_channel_id}'):
-                target = capture_url
-    elif fc_player_bridge.adbtuner_bridge_active(settings):
-        # ADBTuner's source list carries every match (with_drm_matches), and it
-        # re-reads that list when asked for a key it doesn't know yet.
-        from ..adbtuner import stream_url as _adbtuner_stream_url
-        from ..generators.m3u import _tvg_id
-        target = _adbtuner_stream_url(settings.effective_adbtuner_url(), settings.adbtuner_list_id,
-                                      _tvg_id(channel))
-    elif fc_player_bridge.hdmi_bridge_active(settings):
-        target = f'/play/fc-player/{source_name}/{_url_quote(channel.source_channel_id, safe="")}.m3u8'
-    elif capturable:
-        target = capture_url
-    elif settings.bridge_enabled and settings.prismcast_capture_configured():
-        target = f'/play/prismcast/{channel.id}.ts'
+    if chosen:
+        if chosen in PLAYER_METHODS:
+            target = _player_target(chosen)
+        elif chosen == 'capture':
+            target = _capture_target()
+        elif chosen == 'prismcast':
+            target = _prismcast_target()
+        elif chosen == 'charon':
+            target = _charon_target()
+    else:
+        for method in ('ah4c', 'adbtuner', 'hdmi', 'capture', 'prismcast', 'charon'):
+            target = (_player_target(method) if method in PLAYER_METHODS
+                      else _capture_target() if method == 'capture'
+                      else _charon_target() if method == 'charon' else _prismcast_target())
+            if target:
+                break
     if not target:
-        logger.warning('[play] %s/%s is Widevine and no bridge is set up',
-                       source_name, channel.source_channel_id)
-        message = 'This match is Widevine-protected and needs a DRM bridge (Settings > Bridge).'
+        if chosen == 'external':
+            logger.warning('[play] %s/%s is Widevine and its source is assigned to external tuners, '
+                           'which cannot start a tune-time match', source_name, channel.source_channel_id)
+            message = ('This Widevine match cannot be played through the External tuner. '
+                       'Assign this source to a bridge method that FastChannels can redirect, '
+                       'or start it from the External tuner.')
+        elif chosen:
+            logger.warning('[play] %s/%s is Widevine and its source is assigned to %s, which is off or cannot play it',
+                           source_name, channel.source_channel_id, chosen)
+            message = (f'This Widevine match is assigned to the {chosen} bridge method, '
+                       'which is switched off or cannot play it.')
+        else:
+            logger.warning('[play] %s/%s is Widevine and no bridge is set up',
+                           source_name, channel.source_channel_id)
+            message = 'This match is Widevine-protected and needs a DRM bridge (Settings > Bridge).'
         return Response(message + '\n', status=503, mimetype='text/plain',
                         headers={'X-FastChannels-Error': message})
     logger.info('[play] %s/%s is Widevine -> %s', source_name, channel.source_channel_id, target.split('?')[0])
@@ -4197,8 +4402,10 @@ def _drm_event_handoff(channel):
 def _capture_can_take(channel, source_name: str) -> bool:
     """Whether Built-in Capture is on and able to play this bridge channel."""
     from .. import capture
+    from ..drm_bridge import source_uses_bridge
     from ..generators.m3u import _prismcast_capturable
     return (capture.is_active()
+            and source_uses_bridge(channel.source, 'capture')
             and source_name not in capture.INCOMPATIBLE_SOURCES
             and channel.id not in capture.restricted_channel_ids()
             and _prismcast_capturable(channel))
@@ -4236,6 +4443,11 @@ def play_auto(source_name: str, channel_id: str):
     needs_bridge = bool(channel.requires_drm_bridge) and source_name in _DRM_BRIDGE_TRUSTED_SOURCES
     if not needs_bridge:
         return play(source_name, channel_id)
+
+    from ..drm_bridge import source_uses_bridge
+    if not source_uses_bridge(channel.source, 'ah4c'):
+        return Response('This channel is assigned to another bridge method in FastChannels.\n',
+                        status=409, mimetype='text/plain')
 
     from .. import fc_player_bridge
     from ..generators.m3u import _ah4c_play_url
@@ -4284,9 +4496,13 @@ def play_auto_capture(source_name: str, channel_id: str):
         return _gone_response()
 
     from .. import capture
+    from ..drm_bridge import source_uses_bridge
     from ..generators.m3u import _needs_prismcast_bridge, _prismcast_capturable
     if not (_needs_prismcast_bridge(channel) and _prismcast_capturable(channel)):
         return play(source_name, channel_id)
+    if not source_uses_bridge(channel.source, 'capture'):
+        return Response('This channel is assigned to another bridge method in FastChannels.\n',
+                        status=409, mimetype='text/plain')
     if source_name in capture.INCOMPATIBLE_SOURCES or channel.id in capture.restricted_channel_ids():
         return Response('This channel needs a bridge, and its provider refuses Built-in Capture.\n',
                         status=422, mimetype='text/plain')
@@ -4352,7 +4568,11 @@ def prismcast_bridge_ts(channel_id):
     """
     from ..models import AppSettings
     from ..generators.m3u import _prismcast_bridge_url
+    from ..drm_bridge import source_uses_bridge
     channel = channel_for_keyed_id(channel_id)
+    if _channel_needs_bridge(channel) and not source_uses_bridge(channel.source, 'prismcast'):
+        return Response('This channel is assigned to another bridge method in FastChannels.\n',
+                        status=409, mimetype='text/plain')
     settings = AppSettings.get()
     prismcast_url = (settings.effective_prismcast_url() or '').strip().rstrip('/')
     if not settings.prismcast_capture_configured():
