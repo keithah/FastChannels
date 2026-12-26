@@ -46,6 +46,7 @@ _CATEGORY = {
 
 _SESSION_MARGIN = 300         # re-create the anonymous user this long before expiry
 _VIDEO_TOKEN_MARGIN = 3600    # video tokens last ~24 h
+_FAIRPLAY_LIFE = 3600         # the play answer's signed URLs last ~3 h
 
 
 class ViXScraper(BaseScraper):
@@ -63,6 +64,11 @@ class ViXScraper(BaseScraper):
     play call, which returns the DASH manifest and a pre-signed license URL
     (~3 h). The license needs no headers beyond the challenge; the proxy just
     forwards it to that tune's URL, cached per channel.
+
+    FairPlay: the same play call lists an HLS stream (SAMPLE-AES, skd://<key id>)
+    with its own pre-signed license URL, and carries the certificate inline. The
+    license takes JSON {spc: <base64>, assetid: <key id>} and answers {ckc: <base64>}
+    (lura-player.js 4.0.34). Played on a Mac (N+ Univision 24/7).
     """
 
     source_name = 'vix'
@@ -74,6 +80,11 @@ class ViXScraper(BaseScraper):
     stream_audit_enabled = True
     license_url = LICENSE_BASE
     all_channels_require_drm_bridge = True
+    fairplay_enabled = True
+    fairplay_fields = {'req_data': base64.b64encode(b'{"spc":"{CHA-B64}","assetid":"{SKD-ID}"}').decode('ascii'),
+                       'license_headers': {'Content-Type': 'application/json'}}
+    fairplay_unwrapper = 'json,base64'
+    fairplay_unwrapper_params = {'path_data': 'ckc'}
 
     def __init__(self, config: dict | None = None):
         super().__init__(config)
@@ -133,7 +144,8 @@ class ViXScraper(BaseScraper):
             self.resolve(raw_url)
         return raw_url
 
-    def resolve(self, raw_url: str) -> str:
+    def _play(self, raw_url: str) -> tuple[str, dict]:
+        """(channel id, the 'content' of Lura's play answer) for a vix:// URL."""
         if not raw_url.startswith(SCHEME):
             raise ValueError(f'Unsupported ViX stream URL: {raw_url}')
         vid, _, cid = raw_url[len(SCHEME):].partition('/')
@@ -145,14 +157,34 @@ class ViXScraper(BaseScraper):
         r = self.session.post(LURA_PLAY.format(vid=vid), params={'guid': str(uuid.uuid4())},
                               data={'token': f'{token}.{payload}'}, timeout=20)
         r.raise_for_status()
-        media = ((r.json() or {}).get('content') or {}).get('media') or []
-        dash = next((m for m in media if 'dash' in (m.get('type') or '')), None)
-        if not dash or not dash.get('url'):
+        return cid, (r.json() or {}).get('content') or {}
+
+    @staticmethod
+    def _media(content: dict, kind: str) -> dict:
+        return next((m for m in content.get('media') or [] if kind in (m.get('type') or '') and m.get('url')), {})
+
+    def resolve(self, raw_url: str) -> str:
+        cid, content = self._play(raw_url)
+        dash = self._media(content, 'dash')
+        if not dash:
             raise RuntimeError(f'ViX: no DASH stream returned for {cid}')
         playback = dict(self.cache.get('vix_playback') or {})
         playback[_short(cid)] = {'license_url': dash.get('licenseUrl'), 'at': time.time()}
         self._update_cache('vix_playback', playback)
         return dash['url']
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        def mint():
+            cid, content = self._play(raw_url or '')
+            hls = self._media(content, 'mpegURL')
+            # The certificate comes as line-wrapped base64.
+            cert = ''.join((((content.get('clientCertificates') or {}).get('fairplay') or {}).get('data') or '').split())
+            if not hls.get('licenseUrl') or not cert:
+                raise RuntimeError(f'ViX: no FairPlay stream returned for {cid}')
+            return {'manifest': hls['url'], 'license_url': hls['licenseUrl'], 'certificate': cert,
+                    'license_headers': {'Origin': ORIGIN, 'Referer': ORIGIN + '/'},
+                    'expires_at': time.time() + _FAIRPLAY_LIFE}
+        return self.fairplay_cached(f'vix:{raw_url}', mint)
 
     # ── DRM license proxy wiring ─────────────────────────────
 
