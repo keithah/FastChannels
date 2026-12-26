@@ -783,11 +783,9 @@ class FuboScraper(BaseScraper):
             if not manifest or not token or provider != 'irdeto' or '.m3u8' not in manifest:
                 return None
             try:
-                # A child playlist without the Akamai token takes the manifest's.
-                skd = self.hls_skd_uri(manifest, {'User-Agent': _DEFAULT_HEADERS['user-agent']},
-                                       timeout=15, carry_param='hdnts')
+                skd = self.hls_skd_uri(manifest, {'User-Agent': _DEFAULT_HEADERS['user-agent']}, timeout=15)
             except requests.RequestException:
-                skd = ''  # some CDNs only serve the child playlists to the player
+                skd = ''
             if skd:
                 license_url = re.sub(r'(?i)//fubotv\.live\.ott\.irdeto\.com', '//irdeto.fubo.tv',
                                      'https:' + skd[len('skd:'):])

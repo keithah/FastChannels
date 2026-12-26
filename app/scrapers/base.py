@@ -8,7 +8,7 @@ import time
 import unicodedata
 from abc import ABC, abstractmethod
 from typing import Optional
-from urllib.parse import parse_qs, quote, urljoin, urlsplit
+from urllib.parse import quote, urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -962,26 +962,24 @@ class BaseScraper(ABC):
         return None
 
     @staticmethod
-    def hls_skd_uri(manifest_url: str, headers: dict, timeout: int = 20, carry_param: str | None = None) -> str:
+    def hls_skd_uri(manifest_url: str, headers: dict, timeout: int = 20) -> str:
         """Follow one or two HLS playlist hops to the FairPlay skd:// key URI, '' if there
-        is none. With carry_param, a child URL without that query parameter takes the
-        manifest's."""
-        carried = (parse_qs(urlsplit(manifest_url).query).get(carry_param) or [''])[0] if carry_param else ''
+        is none. Cookies are kept between the hops, as a player keeps them: Fubo's CDN
+        names its access token in one and refuses a child playlist without it."""
         current = manifest_url
-        for _ in range(3):
-            r = requests.get(current, headers=headers, timeout=timeout)
-            r.raise_for_status()
-            text = r.text or ''
-            m = re.search(r'URI="(skd://[^"]+)"', text)
-            if m:
-                return m.group(1)
-            nxt = next((ln.strip() for ln in text.splitlines()
-                        if ln.strip() and not ln.strip().startswith('#')), None)
-            if not nxt:
-                break
-            current = urljoin(current, nxt)
-            if carried and f'{carry_param}=' not in current:
-                current += ('&' if '?' in current else '?') + f'{carry_param}={carried}'
+        with requests.Session() as http:
+            for _ in range(3):
+                r = http.get(current, headers=headers, timeout=timeout)
+                r.raise_for_status()
+                text = r.text or ''
+                m = re.search(r'URI="(skd://[^"]+)"', text)
+                if m:
+                    return m.group(1)
+                nxt = next((ln.strip() for ln in text.splitlines()
+                            if ln.strip() and not ln.strip().startswith('#')), None)
+                if not nxt:
+                    break
+                current = urljoin(current, nxt)
         return ''
 
     def fairplay_cached(self, key: str, mint) -> dict | None:
