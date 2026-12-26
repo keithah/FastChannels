@@ -894,18 +894,30 @@ class BaseScraper(ABC):
     # resolve_fairplay(raw_url). The proxy endpoints in routes/play.py own the
     # certificate and license exchange, so credentials stay on the server.
     fairplay_enabled = False
-    fairplay_fields: dict = {}
+    # What a player is told about the license request, in the words of Kodi's
+    # avplayer.drm: license_headers, and where the body is not the bare SPC a
+    # req_data template (base64) with content_id / wrapper beside it.
+    fairplay_fields: dict = {'license_headers': {'Content-Type': 'application/octet-stream'}}
+    # How the CKC comes out of the license answer: 'base64', or 'json,base64' with
+    # fairplay_unwrapper_params = {'path_data': 'a/b/0'}. '' when it is the bare CKC.
     fairplay_unwrapper = ''
     fairplay_unwrapper_params: dict = {}
+    # The application certificate, for sessions that do not name their own.
     fairplay_certificate_url = ''
     fairplay_certificate_headers: dict = {}
+    # False when the license request cannot be written as a template (signed over
+    # its body, say): players then always get the proxy URLs.
+    fairplay_direct_supported = True
 
     @classmethod
     def fairplay_supported_for(cls, ch) -> bool:
+        """Whether this channel has a FairPlay stream.
+        Override in scrapers where only some channels are protected."""
         return bool(cls.fairplay_enabled)
 
     @classmethod
     def fairplay_preview(cls, base_url: str, channel_id: str) -> dict:
+        """What a player needs to do the FairPlay exchange through this server's proxy."""
         info = {k: v for k, v in cls.fairplay_fields.items() if v}
         info['license_type'] = 'fairplay'
         info['server_certificate_url'] = (
@@ -919,9 +931,9 @@ class BaseScraper(ABC):
         """What a player needs to do the FairPlay exchange with the service itself, from a
         resolve_fairplay() session: the license URL and its headers, the certificate, the
         request body template and how to unwrap the answer (the keys Kodi's avplayer.drm
-        takes). None when the exchange can only be done here, because the request is built
-        from the SPC in a way a template can't express: the player then gets the proxy URLs
-        of fairplay_preview()."""
+        takes). None when this session can only be played through the proxy: the player
+        then gets the URLs of fairplay_preview().
+        Override in scrapers whose request body carries per-session values."""
         info = {k: v for k, v in cls.fairplay_fields.items() if v}
         info['license_type'] = 'fairplay'
         info['license_url'] = session['license_url']
@@ -973,6 +985,8 @@ class BaseScraper(ABC):
         return ''
 
     def fairplay_cached(self, key: str, mint) -> dict | None:
+        """The cached FairPlay session under key, or mint()'s, kept until its expires_at
+        (10 minutes when it names none)."""
         now = time.time()
         # Expired sessions go, so one per event ever played does not stay in the cache.
         sessions = {k: v for k, v in (self.cache.get('fairplay_sessions') or {}).items()
@@ -991,10 +1005,15 @@ class BaseScraper(ABC):
     @classmethod
     def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
                                          channel_id: str | None = None) -> tuple[bytes, dict]:
-        return body, dict(session.get('license_headers') or {})
+        """Returns (body, headers) for the license request the proxy makes with a player's body.
+        Override in scrapers that wrap the SPC or sign the request."""
+        return body, {**(cls.fairplay_fields.get('license_headers') or {}),
+                      **(session.get('license_headers') or {})}
 
     @classmethod
     def process_fairplay_license_response(cls, response_bytes: bytes, session: dict | None = None) -> bytes:
+        """The CKC from the license server's answer, unwrapped as fairplay_unwrapper says.
+        Override in scrapers whose answer needs more than that."""
         data = response_bytes
         for step in (cls.fairplay_unwrapper or '').split(','):
             step = step.strip().lower()

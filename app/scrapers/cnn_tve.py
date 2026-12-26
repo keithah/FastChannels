@@ -258,6 +258,8 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
             raise RuntimeError(f'CNN TVE: no stream for {CHANNELS[cid]["name"]}: HTTP {r.status_code} {_bolt_error(r)}')
         return body
 
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         cid = raw_url[len(SCHEME):] if (raw_url or '').startswith(SCHEME) else ''
         if cid not in CHANNELS:
@@ -270,8 +272,7 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
                 raise RuntimeError(f'CNN TVE: no FairPlay stream for {CHANNELS[cid]["name"]}')
             return {'manifest': body['manifest']['url'], 'license_url': scheme['licenseUrl'],
                     'certificate_url': scheme.get('certificateUrl') or '',
-                    'license_headers': {'Content-Type': 'application/json',
-                                        'Origin': SITE, 'Referer': SITE + '/'}}
+                    'license_headers': {'Origin': SITE, 'Referer': SITE + '/'}}
 
         return self.fairplay_cached(f'cnn_tve:{cid}', mint)
 

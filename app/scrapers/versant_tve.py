@@ -166,7 +166,6 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
     # The FairPlay HLS asset of the same entitlement answer, as the site's own
     # player uses it in Safari: the SPC as-is with that asset's X-AxDRM-Message.
     fairplay_enabled = True
-    fairplay_fields = {'license_headers': {'Content-Type': 'application/octet-stream'}}
     config_schema = [
         ConfigField('sign_in_method', 'How do you get MS NOW?', field_type='select', default='tve',
                     options=[{'value': 'tve', 'label': 'Through my TV provider'},
@@ -462,15 +461,21 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
             self.resolve(raw_url)
         return raw_url
 
+    def _lookup(self, cid: str) -> tuple | None:
+        """(page config, its channel, the channel's key) for a channel id, None once it has left the site."""
+        page = self._page_config()
+        ch = page['channels'].get(cid)
+        key = _channel_key((ch or {}).get('title') or '')
+        return (page, ch, key) if ch and key else None
+
     def resolve(self, raw_url: str) -> str:
         if not raw_url.startswith(SCHEME):
             raise ValueError(f'Unsupported Versant TVE stream URL: {raw_url}')
         cid = raw_url[len(SCHEME):]
-        page = self._page_config()
-        ch = page['channels'].get(cid)
-        key = _channel_key((ch or {}).get('title') or '')
-        if not ch or not key:
+        found = self._lookup(cid)
+        if not found:
             raise RuntimeError(f'Versant TVE: channel {cid} is not on usanetwork.com/live any more.')
+        page, ch, key = found
 
         cached = (self.cache.get('versant_playback') or {}).get(cid) or {}
         if (cached.get('url') and time.time() - float(cached.get('cached_at', 0)) < _PLAYBACK_TTL
@@ -491,15 +496,16 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
             raise RuntimeError(f'Versant TVE: no Widevine stream returned for {cid}.')
         return self._save_playback(cid, widevine)
 
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         if not (raw_url or '').startswith(SCHEME):
             return None
         cid = raw_url[len(SCHEME):]
-        page = self._page_config()
-        ch = page['channels'].get(cid)
-        key = _channel_key((ch or {}).get('title') or '')
-        if not ch or not key:
+        found = self._lookup(cid)
+        if not found:
             return None
+        page, ch, key = found
 
         def mint():
             # Always the TV-provider sign-in; see fairplay_supported_for.
@@ -511,8 +517,8 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
                 'manifest': fairplay['url'],
                 'license_url': fairplay.get('licenseUrl') or FAIRPLAY_LICENSE_URL,
                 'certificate_url': fairplay.get('certificateUrl') or '',
-                'license_headers': {'Content-Type': 'application/octet-stream', 'Origin': ORIGIN,
-                                    'Referer': ORIGIN + '/', 'X-AxDRM-Message': fairplay['licenseToken']},
+                'license_headers': {'Origin': ORIGIN, 'Referer': ORIGIN + '/',
+                                    'X-AxDRM-Message': fairplay['licenseToken']},
             }
 
         return self.fairplay_cached(f'versant_tve:{cid}', mint)

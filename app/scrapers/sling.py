@@ -71,7 +71,6 @@ class SlingScraper(BaseScraper):
     # Safari's stream: SAMPLE-AES HLS keyed by skd://p-drmfp.movetv.com/fairplay/<key id>.
     # The raw SPC goes to that address over https and the raw CKC comes back.
     fairplay_enabled = True
-    fairplay_fields = {'license_headers': {'Content-Type': 'application/octet-stream'}}
     fairplay_certificate_url = 'https://p-drmfp.movetv.com/fairplay/certificate'
     config_schema = [
         ConfigField('include_subscription_channels', 'Paid Sling account (premium channels)',
@@ -282,6 +281,8 @@ class SlingScraper(BaseScraper):
                 raise StreamDeadError(format_http_reason("[sling] channel not found", 404, channel_guid)) from exc
             raise
 
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         if not (raw_url or "").startswith("sling://"):
             return None
@@ -306,7 +307,6 @@ class SlingScraper(BaseScraper):
                 "manifest": manifest,
                 "license_url": "https://" + skd.group(1),
                 "license_headers": {
-                    "Content-Type": "application/octet-stream",
                     "Origin": "https://watch.sling.com",
                     "Referer": "https://watch.sling.com/",
                     # The license server answers 403 without all three of these.

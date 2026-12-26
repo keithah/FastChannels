@@ -148,7 +148,6 @@ class DisneyTVEScraper(MvpdCooldownMixin, BaseScraper):
     stream_audit_enabled = True
     license_url = _LICENSE_URL
     fairplay_enabled = True
-    fairplay_fields = {'license_headers': {'Content-Type': 'application/octet-stream'}}
     fairplay_certificate_url = _FAIRPLAY_CERT_URL
     # Widevine CENC on every channel — the HLS master reads as clear to the
     # generic audit, so bridge from the first scrape.
@@ -421,7 +420,6 @@ class DisneyTVEScraper(MvpdCooldownMixin, BaseScraper):
                 'certificate_url': _FAIRPLAY_CERT_URL,
                 'license_headers': {
                     **_BAM_HEADERS,
-                    'Content-Type': 'application/octet-stream',
                     'Authorization': minted['token'],
                     'x-playback-rights-authorization': minted['rights_ctx'],
                 },

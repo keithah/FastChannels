@@ -220,7 +220,6 @@ class FuboScraper(BaseScraper):
     license_url = 'https://irdeto.fubo.tv/licenseServer/widevine/v1/FuboTV/license'
     # The Irdeto FairPlay exchange is the raw SPC in, the raw CKC out.
     fairplay_enabled = True
-    fairplay_fields = {'license_headers': {'Content-Type': 'application/octet-stream'}}
     fairplay_certificate_url = _FAIRPLAY_CERT_URL
 
     @classmethod
@@ -803,7 +802,6 @@ class FuboScraper(BaseScraper):
             return {'manifest': manifest, 'license_url': license_url,
                     'certificate_url': drm.get('certificateUrl'),
                     'license_headers': {'Authorization': f'Bearer {token}',
-                                        'Content-Type': 'application/octet-stream',
                                         'Origin': 'https://www.fubo.tv',
                                         'Referer': 'https://www.fubo.tv/'}}
 

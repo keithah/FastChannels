@@ -263,7 +263,6 @@ class HuluLiveScraper(BaseScraper):
     epg_quality = 'full'
     license_url = LICENSE_BASE
     fairplay_enabled = True
-    fairplay_fields = {'license_headers': {'Content-Type': 'application/octet-stream'}}
     all_channels_require_drm_bridge = True
     # Each playlist call holds a stream slot for ~2 minutes: no audit, and no
     # manifest probe after a tune.
@@ -634,8 +633,7 @@ class HuluLiveScraper(BaseScraper):
                 code, message = data.get('code') or '', data.get('message') or r.text[:200]
                 raise RuntimeError(f'Hulu + Live TV FairPlay: HTTP {r.status_code} {message} ({code})')
             return {'manifest': data['stream_url'], 'license_url': data['fp_server'],
-                    'certificate_url': data.get('fp_cert') or '',
-                    'license_headers': {'Content-Type': 'application/octet-stream'}}
+                    'certificate_url': data.get('fp_cert') or ''}
 
         return self.fairplay_cached(f'hulu_live:{cid}', mint)
 
@@ -649,7 +647,7 @@ class HuluLiveScraper(BaseScraper):
     @classmethod
     def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
                                          channel_id: str | None = None) -> tuple[bytes, dict]:
-        return base64.b64encode(body), dict(session.get('license_headers') or {})
+        return base64.b64encode(body), super().prepare_fairplay_license_request(body, config, session, channel_id)[1]
 
     @classmethod
     def process_fairplay_license_response(cls, response_bytes: bytes, session: dict | None = None) -> bytes:

@@ -1048,6 +1048,8 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
     def resolve(self, raw_url: str) -> str:
         return self._playback_url(raw_url)
 
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         if not (raw_url or '').startswith(SCHEME):
             return None
@@ -1063,7 +1065,6 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
                 'manifest': manifest_url,
                 'license_url': (self._drm_proxy_url(secret, match.group(1) if match else stream_access_name, 'fairplay')
                                 if secret else self.license_url),
-                'license_headers': {'Content-Type': 'text/plain'},
                 'expires_at': time.time() + _FAIRPLAY_SESSION_TTL,
             }
 

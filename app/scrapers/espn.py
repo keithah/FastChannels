@@ -877,7 +877,6 @@ class ESPNScraper(BaseScraper):
     audit_requires_config = [('refresh_token', 'adobe_client_id')]
     license_url = _LICENSE_URL
     fairplay_enabled = True
-    fairplay_fields = {'license_headers': {'Content-Type': 'application/octet-stream'}}
     fairplay_certificate_url = _FAIRPLAY_CERT_URL
     # Widevine-CENC on every channel — the HLS master looks clear to the generic
     # audit, so bridge from the first scrape rather than waiting for detection.
@@ -1246,9 +1245,11 @@ class ESPNScraper(BaseScraper):
             'targeting': {'device': {'deviceOsName': 'windows', 'playerFrameworkName': 'HiVE-DMP'}},
         }
 
-    def _post_playback(self, url: str, body: dict, token: str, fairplay: bool = False) -> requests.Response:
+    def _post_playback(self, url: str, playback_id: str, token: str, fairplay: bool = False,
+                       **extra) -> requests.Response:
         if fairplay:
             url = url.removesuffix('ctr-regular') + _FAIRPLAY_SCENARIO
+        body = {**self._playback_body(playback_id, fairplay), **extra}
         return self.session.post(url, json=body, timeout=20, headers={
             **_BAM_HEADERS, 'Authorization': 'Bearer ' + token,
             'Content-Type': 'application/json', 'Accept': 'application/vnd.media-service+json',
@@ -1258,7 +1259,7 @@ class ESPNScraper(BaseScraper):
 
     def _mint_playback(self, playback_id: str, label: str, fairplay: bool = False) -> dict:
         access_token = self._access_token()
-        r = self._post_playback(_PLAYBACK_URL, self._playback_body(playback_id, fairplay), access_token, fairplay)
+        r = self._post_playback(_PLAYBACK_URL, playback_id, access_token, fairplay)
         return self._parse_playback(r, label, 'account')
 
     def _mint_tve(self, playback_id: str, airing: dict, label: str, fairplay: bool = False) -> dict:
@@ -1270,12 +1271,11 @@ class ESPNScraper(BaseScraper):
                     "<media:rating scheme='urn:v-chip'></media:rating></item></channel></rss>")
         fingerprint = base64.b64encode(self.config['adobe_device_fingerprint'].encode()).decode()
         for attempt in range(2):
-            body = {**self._playback_body(playback_id, fairplay), 'tveAuth': {
+            r = self._post_playback(_TVE_PLAYBACK_URL, playback_id, anon, fairplay, tveAuth={
                 'tokenType': 'ADOBE', 'resource': resource,
                 'accessToken': self._adobe_access_token(force=attempt > 0),
                 'deviceIdentifier': 'fingerprint ' + fingerprint, 'mvpd': self.config['adobe_mvpd'],
-            }}
-            r = self._post_playback(_TVE_PLAYBACK_URL, body, anon, fairplay)
+            })
             # 401 adobe-pass-unauthorized: usually just a stale client token.
             rejected = r.status_code == 401 and _error(r).get('code') == 'adobe-pass-unauthorized'
             if not rejected:
@@ -1327,6 +1327,8 @@ class ESPNScraper(BaseScraper):
         self._update_cache('espn_streams', streams)
         return streams[network_id]['manifest_url']
 
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         event = (raw_url or '').startswith(EVENT_STREAM_PREFIX)
         if event:
@@ -1348,7 +1350,6 @@ class ESPNScraper(BaseScraper):
                 'license_url': _FAIRPLAY_EVENT_LICENSE_URL if event else _FAIRPLAY_LICENSE_URL,
                 'license_headers': {
                     **_BAM_HEADERS,
-                    'Content-Type': 'application/octet-stream',
                     'Authorization': token,
                     'x-playback-rights-authorization': minted['rights_ctx'],
                 },

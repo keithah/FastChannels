@@ -877,7 +877,7 @@ def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
             _base = request.host_url.rstrip('/')
             _enc = _quote(ch.source_channel_id, safe='')
             playback_mode = stream_type = 'hls'
-            if fairplay == 'direct':
+            if fairplay == 'direct' and fp_cls.fairplay_direct_supported:
                 # The service's own manifest, license and certificate URLs, for the player
                 # to use itself.
                 fp_scraper = fp_cls(config=ch.source.config or {})

@@ -132,7 +132,6 @@ class PBSScraper(BaseScraper):
     license_url = "https://proxy.drm.pbs.org/license/widevine/"
     # A DRM feed also has a FairPlay HLS stream (drm_hls_url, fairplay_license).
     fairplay_enabled = True
-    fairplay_fields = {"license_headers": {"Content-Type": "application/octet-stream"}}
     fairplay_certificate_url = FAIRPLAY_CERT_URL
 
     @classmethod
@@ -492,6 +491,8 @@ class PBSScraper(BaseScraper):
     def audit_resolve(self, raw_url: str) -> str:
         return self.resolve(raw_url)
 
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         """The feed's FairPlay HLS stream, as PBS's own player uses it in Safari:
         the certificate is a plain GET, and the license proxy takes the raw SPC
@@ -508,8 +509,7 @@ class PBSScraper(BaseScraper):
             "manifest": manifest,
             "license_url": license_url,
             "certificate_url": (feed.get("fairplay_certificate") or "").strip(),
-            "license_headers": {**self.license_request_headers(self.config),
-                                "Content-Type": "application/octet-stream"},
+            "license_headers": self.license_request_headers(self.config),
         }
 
     @classmethod

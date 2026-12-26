@@ -231,6 +231,8 @@ class PeacockScraper(BaseScraper):
         'req_data': base64.b64encode(b'spc={CHA-B64U}&assetId={SKD-HOST}').decode('ascii'),
         'license_headers': {'Content-Type': 'application/x-www-form-urlencoded'},
     }
+    # The license request is signed over its body (x-sky-signature), so only the proxy makes it.
+    fairplay_direct_supported = False
     fairplay_unwrapper = 'json,base64'
     fairplay_unwrapper_params = {'path_data': 'ckc'}
     fairplay_certificate_url = f'{OVP}/drm/certificate/fairplay.cer'
@@ -682,6 +684,8 @@ class PeacockScraper(BaseScraper):
         logger.info('[peacock] resolved channel=%s protection=%s', channel_id, protection.get('type'))
         return mpd_url
 
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         channel_id = (raw_url or '').removeprefix(SCHEME)
 
@@ -698,11 +702,6 @@ class PeacockScraper(BaseScraper):
                     'certificate_url': f'{u.scheme}://{u.netloc}/drm/certificate/fairplay.cer'}
 
         return self.fairplay_cached(f'peacock:{channel_id}', mint)
-
-    @classmethod
-    def fairplay_direct(cls, session: dict, config: dict, channel_id: str | None = None) -> dict | None:
-        # The license request is signed over its body (x-sky-signature), so it is made here.
-        return None
 
     @classmethod
     def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
