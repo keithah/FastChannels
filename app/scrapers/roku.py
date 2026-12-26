@@ -109,6 +109,10 @@ _DASH_TTL = 5 * 60 * 60  # match HLS TTL — both derive from the same playback 
 # Base license host (presence flags the source DRM-capable; real per-session URL is
 # captured in resolve_dash() and surfaced via get_license_url()).
 _WV_LICENSE_BASE = "https://wv-license.sr.roku.com/license/v2/license/wv"
+# FairPlay: the certificate the web player loads; sessions are kept well inside the
+# life of the playback session JWT (see _DASH_TTL).
+_FAIRPLAY_CERT_URL = "https://s3.amazonaws.com/playback-public-certs/fairplay.cer"
+_FAIRPLAY_TTL = 60 * 60
 _OSM_BASE = "https://osm.sr.roku.com"
 # OSM stream URL pattern: /osm/v1/hls/master/{selector_uuid}/{session_token}/index.m3u8
 _OSM_STREAM_RE = re.compile(r"/osm/v1/hls/master/([0-9a-f-]{36})/([0-9a-f]+)/index\.m3u8")
@@ -198,6 +202,8 @@ class RokuScraper(BaseScraper):
     # /play/roku/license proxy. The real per-session license URL (with token) is
     # captured in resolve_dash() and returned by get_license_url() keyed by station.
     license_url           = _WV_LICENSE_BASE
+    fairplay_enabled      = True
+    fairplay_certificate_url = _FAIRPLAY_CERT_URL
     # Legacy description cache remains lazy so old cached data is not loaded on
     # play/resolve paths. The dated EPG response supplies descriptions directly.
     LAZY_CACHE_KEYS       = frozenset({"description_cache"})
@@ -1919,6 +1925,48 @@ class RokuScraper(BaseScraper):
             return None
         return entry
 
+    def _drm_playback(self, station_id: str, media_format: str, drm_type: str, what: str) -> dict:
+        """Roku's playback answer for a station in one protected format."""
+        if self._cooldown_active():
+            raise RuntimeError(
+                f"[roku] {what} blocked by 403 cooldown for {self._cooldown_remaining()}s"
+            )
+        if not self._ensure_session():
+            raise RuntimeError(f"[roku] {what} — could not obtain session for {station_id}")
+
+        play_id = self._cached_play_id(station_id)
+        if not play_id:
+            content_data = self._fetch_content(station_id, _raise_on_404=True)
+            if content_data:
+                view_opts = content_data.get("viewOptions") or [{}]
+                play_id = view_opts[0].get("playId") if view_opts else None
+                self._cache_play_id(station_id, play_id)
+        if not play_id:
+            raise RuntimeError(f"[roku] {what} — no playId for {station_id}")
+
+        session_id = self.session.cookies.get("_usn", "roku-scraper")
+        body = {
+            "rokuId":      station_id,
+            "playId":      play_id,
+            "mediaFormat": media_format,  # asked for outright: the play_id may hint another
+            "drmType":     drm_type,
+            "quality":     "fhd",
+            "bifUrl":      None,
+            "adPolicyId":  "",
+            "providerId":  "rokuavod",
+            "playbackContextParams": (
+                f"sessionId={session_id}"
+                "&pageId=trc-us-live-ml-page-en-current"
+                "&isNewSession=0&idType=roku-trc"
+            ),
+        }
+        r = self._api_post(_PLAYBACK, json_body=body, timeout=12, label=f"{drm_type} playback for {station_id}")
+        if r.status_code != 200:
+            if r.status_code in (401, 403, 404, 502):
+                self._invalidate_play_id(station_id)
+            raise RuntimeError(f"[roku] {what} playback returned {r.status_code} for {station_id}")
+        return self._json_body(r, f"{drm_type} playback")
+
     def resolve_dash(self, raw_url: str, *, allow_cached: bool = True) -> dict:
         """Resolve a Roku channel to its CENC DASH variant for browser EME playback.
 
@@ -1937,45 +1985,7 @@ class RokuScraper(BaseScraper):
                 logger.debug("[roku] resolve_dash %s via dash cache", station_id)
                 return {"mpd_url": cached["mpd_url"], "license_url": cached.get("license_url")}
 
-        if self._cooldown_active():
-            raise RuntimeError(
-                f"[roku] resolve_dash blocked by 403 cooldown for {self._cooldown_remaining()}s"
-            )
-        if not self._ensure_session():
-            raise RuntimeError(f"[roku] resolve_dash — could not obtain session for {station_id}")
-
-        play_id = self._cached_play_id(station_id)
-        if not play_id:
-            content_data = self._fetch_content(station_id, _raise_on_404=True)
-            if content_data:
-                view_opts = content_data.get("viewOptions") or [{}]
-                play_id = view_opts[0].get("playId") if view_opts else None
-                self._cache_play_id(station_id, play_id)
-        if not play_id:
-            raise RuntimeError(f"[roku] resolve_dash — no playId for {station_id}")
-
-        session_id = self.session.cookies.get("_usn", "roku-scraper")
-        body = {
-            "rokuId":      station_id,
-            "playId":      play_id,
-            "mediaFormat": "mpeg-dash",   # force DASH even when the play_id hints m3u
-            "drmType":     "widevine",
-            "quality":     "fhd",
-            "bifUrl":      None,
-            "adPolicyId":  "",
-            "providerId":  "rokuavod",
-            "playbackContextParams": (
-                f"sessionId={session_id}"
-                "&pageId=trc-us-live-ml-page-en-current"
-                "&isNewSession=0&idType=roku-trc"
-            ),
-        }
-        r = self._api_post(_PLAYBACK, json_body=body, timeout=12, label=f"dash playback for {station_id}")
-        if r.status_code != 200:
-            if r.status_code in (401, 403, 404, 502):
-                self._invalidate_play_id(station_id)
-            raise RuntimeError(f"[roku] resolve_dash playback returned {r.status_code} for {station_id}")
-        data = self._json_body(r, "dash playback")
+        data = self._drm_playback(station_id, "mpeg-dash", "widevine", "resolve_dash")
         mpd_url = data.get("url", "")
         license_url = (((data.get("drm") or {}).get("widevine") or {}).get("licenseServer")) or None
         if not mpd_url:
@@ -1986,6 +1996,26 @@ class RokuScraper(BaseScraper):
         logger.info("[roku] resolve_dash %s via playback_api (license=%s)",
                     station_id, "yes" if license_url else "no")
         return {"mpd_url": mpd_url, "license_url": license_url}
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        """The FairPlay HLS variant of a protected channel: Roku's playback call with
+        drmType 'fairplay' answers with the HLS URL and a per-session license URL. The
+        license takes the raw SPC and answers with the raw CKC. Played on a Mac
+        (ABC News Live)."""
+        if not (raw_url or "").startswith("roku://"):
+            return None
+        station_id = raw_url[len("roku://"):]
+
+        def mint():
+            data = self._drm_playback(station_id, "m3u", "fairplay", "resolve_fairplay")
+            license_url = ((data.get("drm") or {}).get("fairplay") or {}).get("licenseServer")
+            if not data.get("url") or not license_url:
+                return None   # a clear channel: no FairPlay stream
+            self._persist_session()
+            return {"manifest": data["url"], "license_url": license_url,
+                    "license_headers": {"Origin": _BASE, "Referer": _BASE + "/"},
+                    "expires_at": time.time() + _FAIRPLAY_TTL}
+        return self.fairplay_cached(f"roku:{station_id}", mint)
 
     @classmethod
     def license_request_headers(cls, config: dict) -> dict:
