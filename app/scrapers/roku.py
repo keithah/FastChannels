@@ -1997,6 +1997,11 @@ class RokuScraper(BaseScraper):
                     station_id, "yes" if license_url else "no")
         return {"mpd_url": mpd_url, "license_url": license_url}
 
+    @classmethod
+    def fairplay_supported_for(cls, ch) -> bool:
+        # Most Roku channels are clear HLS; the stream audit flags the protected ones.
+        return bool(getattr(ch, "requires_drm_bridge", False))
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         """The FairPlay HLS variant of a protected channel: Roku's playback call with
         drmType 'fairplay' answers with the HLS URL and a per-session license URL. The
