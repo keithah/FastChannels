@@ -2747,6 +2747,34 @@ async function saveExternalPlayerToggle() {
   }
 }
 
+async function saveExternalPlayerPlaylistUrl() {
+  const input = document.getElementById('external-player-playlist-url');
+  if (!input) return;
+  await saveSettings({ external_player_playlist_url: input.value.trim() }, 'external-player-status');
+}
+
+async function saveSourceBridge(select) {
+  const status = document.getElementById('source-bridge-status-' + select.dataset.sourceId);
+  select.disabled = true;
+  status.textContent = 'Saving…';
+  try {
+    const r = await fetch(`/api/sources/${select.dataset.sourceId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bridge_method: select.value }),
+    });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    select.dataset.saved = select.value;
+    status.textContent = 'Saved';
+  } catch (e) {
+    select.value = select.dataset.saved;
+    status.textContent = '✕ ' + e.message;
+  } finally {
+    select.disabled = false;
+    setTimeout(() => { status.textContent = ''; }, 4000);
+  }
+}
+
 async function copyExternalPlayerToken() {
   const box = document.getElementById('external-player-token');
   if (!box || !box.value) return;

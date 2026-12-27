@@ -493,7 +493,35 @@ def inspect_channel(channel_id):
         return jsonify({'status': 'error', 'detail': str(e)})
 
 
-def _get_playback_info(ch, fast_mode=True, browser=False):
+def _bridge_play_url(ch, settings) -> str | None:
+    """This server's bridge route for a DRM channel, following its source's bridge
+    method: a route of another method answers 409. Auto keeps the old order (HDMI
+    player, then PrismCast). None when the chosen method is off, cannot play the
+    channel, or has no route here (ADBTuner, external tuners)."""
+    from urllib.parse import quote
+    from .. import fc_player_bridge
+    from ..drm_bridge import DRM_BRIDGE_TRUSTED_SOURCES, source_bridge_method
+    from ..generators.m3u import _prismcast_capturable
+    from .play import _capture_can_take
+    name, enc = ch.source.name, quote(ch.source_channel_id, safe='')
+    trusted = name in DRM_BRIDGE_TRUSTED_SOURCES
+    routes = {   # method: (ready, route)
+        'hdmi': (lambda: trusted and fc_player_bridge.hdmi_bridge_active(settings),
+                 f'/play/fc-player/{name}/{enc}.m3u8'),
+        # play_auto sends the tune on to ah4c, as it does for Channels DVR.
+        'ah4c': (lambda: trusted and fc_player_bridge.ah4c_bridge_active(settings),
+                 f'/play/auto/{name}/{enc}.m3u8'),
+        'prismcast': (settings.prismcast_capture_configured, f'/play/prismcast/{ch.id}.ts'),
+        'capture': (lambda: _capture_can_take(ch, name), f'/play/capture/{ch.id}.m3u8'),
+        'charon': (lambda: settings.charon_capture_configured() and _prismcast_capturable(ch),
+                   f'/play/charon/{ch.id}.ts'),
+    }
+    chosen = source_bridge_method(ch.source)
+    return next((routes[m][1] for m in ((chosen,) if chosen else ('hdmi', 'prismcast'))
+                 if m in routes and routes[m][0]()), None)
+
+
+def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
     """
     Resolve playback URLs and mode for a channel.
     Returns dict: stream_type, preview_url, play_url, playback_mode, license_url,
@@ -835,17 +863,7 @@ def _get_playback_info(ch, fast_mode=True, browser=False):
     # bridge is actually configured so "Open in VLC"/"Open in New Tab" hand back
     # something playable instead of a black screen.
     if getattr(ch, 'requires_drm_bridge', False) and ch.source and ch.source.name and ch.source_channel_id:
-        from ..drm_bridge import DRM_BRIDGE_TRUSTED_SOURCES as _DRM_TRUSTED
-        from .. import fc_player_bridge as _fc_player_bridge
-        from urllib.parse import quote as _quote
-        _settings = AppSettings.get()
-        if (
-            ch.source.name in _DRM_TRUSTED
-            and _fc_player_bridge.hdmi_bridge_active(_settings)
-        ):
-            play_url = f'/play/fc-player/{ch.source.name}/{_quote(ch.source_channel_id, safe="")}.m3u8'
-        elif _settings.prismcast_capture_configured():
-            play_url = f'/play/prismcast/{ch.id}.ts'
+        play_url = _bridge_play_url(ch, AppSettings.get()) or play_url
 
     # True exactly when the URL the watch page will actually use
     # (info.get('preview_url') or info.get('play_url')) is the fc-player bridge URL —
@@ -868,6 +886,29 @@ def _get_playback_info(ch, fast_mode=True, browser=False):
         license_url = None
         needs_detection = is_fc_player_bridge = False
 
+    fairplay_info = None
+    fp_cls = registry.get(ch.source.name) if fairplay and ch.source and ch.source_channel_id else None
+    if fp_cls and fp_cls.fairplay_enabled and fp_cls.fairplay_supported_for(ch):
+        from urllib.parse import quote as _quote
+        playback_mode = stream_type = 'hls'
+        if fairplay == 'direct' and fp_cls.fairplay_direct_supported:
+            # The service's own manifest, license and certificate URLs, for the
+            # player to use itself.
+            from .play import fairplay_session
+            fp_scraper, fp_session = fairplay_session(ch)
+            if fp_session and fp_session.get('manifest') and fp_session.get('license_url'):
+                fairplay_info = fp_cls.fairplay_direct(
+                    fp_session, {**(ch.source.config or {}), **fp_scraper.cache}, ch.source_channel_id)
+            if fairplay_info:
+                preview_url = play_url = fp_session['manifest']
+                license_url = fairplay_info.pop('license_url')
+        if not fairplay_info:
+            _base = request.host_url.rstrip('/')
+            _enc = _quote(ch.source_channel_id, safe='')
+            preview_url = play_url = f'/play/{ch.source.name}/{_enc}/fairplay.m3u8'
+            license_url = f'{_base}/play/{ch.source.name}/fairplay/license?channel_id={_enc}'
+            fairplay_info = fp_cls.fairplay_preview(_base, ch.source_channel_id)
+
     return {
         'capture_only': capture_only,
         'stream_type': stream_type,
@@ -877,6 +918,7 @@ def _get_playback_info(ch, fast_mode=True, browser=False):
         'license_url': license_url,
         'needs_detection': needs_detection,
         'is_fc_player_bridge': is_fc_player_bridge,
+        'fairplay': fairplay_info,
     }
 
 
@@ -892,13 +934,16 @@ def preview_channel(channel_id):
     ch = Channel.query.get_or_404(channel_id)
     now = datetime.now(timezone.utc)
     fast_mode = request.args.get('detect', '1') == '0'
-    info = _get_playback_info(ch, fast_mode=fast_mode, browser=True)
+    # fairplay=1 or proxy: this server's FairPlay URLs. fairplay=direct: the service's own.
+    fairplay = {'1': 'proxy', 'proxy': 'proxy', 'direct': 'direct'}.get(request.args.get('fairplay') or '', False)
+    info = _get_playback_info(ch, fast_mode=fast_mode, browser=True, fairplay=fairplay)
     stream_type = info['stream_type']
     preview_url = info['preview_url']
     play_url = info['play_url']
     playback_mode = info['playback_mode']
     license_url = info['license_url']
     needs_detection = info['needs_detection']
+    fairplay_info = info.get('fairplay') or {}
 
     current_program = (
         Program.query
@@ -983,6 +1028,7 @@ def preview_channel(channel_id):
             'description': ch.description,
             'license_url': license_url,
             'requires_drm_bridge': bool(ch.requires_drm_bridge),
+            **fairplay_info,
         },
         'current_program': _program_dict(current_program),
         'next_program': _program_dict(next_program),

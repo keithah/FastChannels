@@ -1,9 +1,14 @@
+import base64
 import copy
+import json
 import logging
+import re
 import socket
+import time
 import unicodedata
 from abc import ABC, abstractmethod
 from typing import Optional
+from urllib.parse import quote, urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -12,6 +17,12 @@ from urllib3.util.retry import Retry
 from ..sports import normalize_league, normalize_sport, sport_for_league
 
 logger = logging.getLogger(__name__)
+
+# What the FairPlay requests of several scrapers go out as: Safari on a Mac, and on an iPhone.
+SAFARI_UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 '
+             '(KHTML, like Gecko) Version/18.0 Safari/605.1.15')
+IOS_SAFARI_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 '
+                 '(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')
 
 _SPANISH_LANGUAGE_MARKERS = (
     'en espanol',
@@ -883,6 +894,163 @@ class BaseScraper(ABC):
         """Returns (body, headers) for a license request.
         Override in scrapers that need auth headers or challenge body transforms."""
         return challenge, cls.license_request_headers(config)
+
+    # ── FairPlay (HLS) DRM ──────────────────────────────────────────────
+    # A scraper with FairPlay sets fairplay_enabled = True and implements
+    # resolve_fairplay(raw_url); what its license exchange needs beyond the default
+    # (the bare SPC in, the bare CKC out) it declares below. The preview's fairplay=1
+    # points a player at the proxy routes in routes/play.py, which keep the exchange
+    # and the credentials on the server; fairplay=direct hands the player the
+    # service's own URLs with a session's license_headers. See docs/fairplay.md.
+    fairplay_enabled = False
+    # True where most channels are clear HLS: only a channel flagged as needing a
+    # DRM bridge (by the stream audit or a DRM probe) has a FairPlay stream.
+    fairplay_protected_only = False
+    # False when the license request cannot be written as a template (signed over
+    # its body, say) or its headers must stay here: players always get the proxy.
+    fairplay_direct_supported = True
+    # What a player is told about the license request, in the words of Kodi's
+    # avplayer.drm: license_headers, and where the body is not the bare SPC a
+    # req_data template (plain text here, base64 on the wire) with content_id.
+    fairplay_fields: dict = {'license_headers': {'Content-Type': 'application/octet-stream'}}
+    # Where the CKC is in the license answer: '' when it is the answer, 'base64',
+    # or 'json:<path>' for base64 at a JSON path such as 'a/b/0'.
+    fairplay_ckc = ''
+    # The application certificate, for sessions that do not name their own.
+    fairplay_certificate_url = ''
+    fairplay_certificate_headers: dict = {}
+
+    @classmethod
+    def fairplay_supported_for(cls, ch) -> bool:
+        """Whether this channel has a FairPlay stream.
+        Override in scrapers where only some channels are protected."""
+        return bool(cls.fairplay_enabled and (
+            not cls.fairplay_protected_only or getattr(ch, 'requires_drm_bridge', False)))
+
+    @classmethod
+    def _fairplay_request(cls) -> dict:
+        info = {'license_type': 'fairplay', **{k: v for k, v in cls.fairplay_fields.items() if v}}
+        if 'req_data' in info:
+            info['req_data'] = base64.b64encode(info['req_data'].encode()).decode()
+        return info
+
+    @classmethod
+    def fairplay_preview(cls, base_url: str, channel_id: str) -> dict:
+        """What a player needs to do the FairPlay exchange through this server's proxy."""
+        return {**cls._fairplay_request(), 'server_certificate_url': (
+            f"{base_url}/play/{cls.source_name}/fairplay/certificate"
+            f"?channel_id={quote(str(channel_id), safe='')}")}
+
+    @classmethod
+    def fairplay_direct(cls, session: dict, config: dict, channel_id: str | None = None) -> dict | None:
+        """What a player needs to do the FairPlay exchange with the service itself, from a
+        resolve_fairplay() session: the license URL and its headers, the certificate, the
+        request body template and how to unwrap the answer. None when this session can
+        only be played through the proxy: the player then gets fairplay_preview().
+        Override in scrapers whose request body carries per-session values."""
+        info = cls._fairplay_request()
+        info['license_url'] = session['license_url']
+        info['license_headers'] = {**info.get('license_headers', {}), **(session.get('license_headers') or {})}
+        if session.get('certificate'):
+            info['server_certificate'] = session['certificate']
+        else:
+            info['server_certificate_url'] = session.get('certificate_url') or cls.fairplay_certificate_url
+            if (cert_headers := session.get('certificate_headers') or cls.fairplay_certificate_headers):
+                info['server_certificate_headers'] = dict(cert_headers)
+        kind, _, path = cls.fairplay_ckc.partition(':')
+        if kind:
+            info['unwrapper'] = 'json,base64' if kind == 'json' else kind
+        if path:
+            info['unwrapper_params'] = {'path_data': path}
+        if session.get('expires_at'):
+            info['expires_at'] = session['expires_at']
+        return info
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        """Resolve a FairPlay HLS session for raw_url. Returns manifest, license_url,
+        certificate (base64) or certificate_url, license_headers, certificate_headers
+        and expires_at; or None when the channel has no FairPlay stream. Subclasses
+        queue their cache changes with _update_cache."""
+        return None
+
+    @staticmethod
+    def hls_skd_uri(manifest_url: str, headers: dict, timeout: int = 20) -> str:
+        """Follow one or two HLS playlist hops to the FairPlay skd:// key URI, '' if there
+        is none. Cookies are kept between the hops, as a player keeps them: Fubo's CDN
+        names its access token in one and refuses a child playlist without it."""
+        current = manifest_url
+        with requests.Session() as http:
+            for _ in range(3):
+                r = http.get(current, headers=headers, timeout=timeout)
+                r.raise_for_status()
+                text = r.text or ''
+                if (m := re.search(r'URI="(skd://[^"]+)"', text)):
+                    return m.group(1)
+                nxt = next((ln.strip() for ln in text.splitlines()
+                            if ln.strip() and not ln.strip().startswith('#')), None)
+                if not nxt:
+                    break
+                current = urljoin(r.url or current, nxt)   # r.url: after any redirect
+        return ''
+
+    def fairplay_cached(self, key: str, mint) -> dict | None:
+        """The cached FairPlay session under key, or mint()'s, kept until its expires_at
+        (10 minutes when it names none)."""
+        now = time.time()
+        # Expired sessions go, so one per event ever played does not stay in the cache.
+        sessions = {k: v for k, v in (self.cache.get('fairplay_sessions') or {}).items()
+                    if isinstance(v, dict) and float(v.get('expires_at') or 0) > now}
+        if key not in sessions:
+            data = mint()
+            if not data:
+                return None
+            sessions[key] = {'expires_at': now + 600, **data}
+            self._update_cache('fairplay_sessions', sessions)
+        return sessions[key]
+
+    @classmethod
+    def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
+                                         channel_id: str | None = None) -> tuple[bytes, dict]:
+        """Returns (body, headers) for the license request the proxy makes with a player's body.
+        Override in scrapers that wrap the SPC or sign the request."""
+        return body, {**cls.fairplay_fields.get('license_headers', {}),
+                      **(session.get('license_headers') or {})}
+
+    @classmethod
+    def process_fairplay_license_response(cls, response_bytes: bytes, session: dict | None = None) -> bytes:
+        """The CKC from the license server's answer, found as fairplay_ckc says. Raises
+        when the answer holds none (an error sent with HTTP 200), so the proxy reports
+        it instead of handing it to the player as a key."""
+        kind, _, path = cls.fairplay_ckc.partition(':')
+        data = response_bytes
+        try:
+            if kind == 'json':
+                data = json.loads(data)
+                for part in path.split('/'):
+                    data = data[int(part) if isinstance(data, list) else part]
+                data = data.encode()
+            if kind:
+                data = data.strip()
+                data = base64.b64decode(data + b'=' * (-len(data) % 4))
+        except (LookupError, TypeError, ValueError, AttributeError):
+            data = b''
+        if not data:
+            raise ValueError(f'no key in the license answer: {response_bytes[:200]!r}')
+        return data
+
+    @classmethod
+    def fairplay_license(cls, body: bytes, config: dict, session: dict,
+                         channel_id: str | None = None) -> bytes:
+        """The proxy's license exchange: a player's request body in, the CKC out. Raises
+        when the service refuses. Override to try again after a refusal."""
+        if '{SKD-' in session['license_url']:
+            raise ValueError('the license URL has a part only the player can fill in (fairplay=direct)')
+        data, headers = cls.prepare_fairplay_license_request(body, config, session, channel_id)
+        r = requests.post(session['license_url'], data=data, timeout=20,
+                          headers={'Content-Type': 'application/octet-stream', **headers})
+        if r.status_code >= 400:
+            raise RuntimeError(f'license HTTP {r.status_code}: {r.content[:200]!r}')
+        return cls.process_fairplay_license_response(r.content, session)
 
     def run(self) -> tuple[list[ChannelData], list[ProgramData]]:
         channels = self.fetch_channels()

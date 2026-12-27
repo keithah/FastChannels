@@ -25,6 +25,24 @@ log = logging.getLogger(__name__)
 output_bp = Blueprint('output', __name__)
 
 
+@output_bp.route('/channels.m3u8')
+@output_bp.route('/m3u/bridge')
+def m3u_bridge():
+    """One bridge playlist for every DRM channel, routed by each source's bridge choice."""
+    settings = AppSettings.get()
+    if not settings.bridge_enabled:
+        return Response('Bridge mode is off (Bridge page).\n', status=503, mimetype='text/plain',
+                        headers={'Retry-After': '15'})
+    from .. import external_playlist, fc_player_bridge
+    from ..generators.m3u import generate_bridge_m3u
+    tuner_playlist = (external_playlist.entries(settings.external_player_playlist_url)
+                      if fc_player_bridge.external_player_configured(settings) else {})
+    content = generate_bridge_m3u(_filters(), base_url=public_base_url(), external_entries=tuner_playlist)
+    return Response(content, mimetype='application/x-mpegurl',
+                    headers={'Content-Disposition': 'attachment; filename="fastchannels-bridge.m3u"',
+                             'Cache-Control': 'no-store, max-age=0, must-revalidate'})
+
+
 def _log_epg_request(label: str, path, stale: bool) -> None:
     """Log detailed diagnostics for an EPG XML request."""
     ua      = request.headers.get('User-Agent', '–')
@@ -912,7 +930,7 @@ def m3u_fc_player_adbtuner_source():
     path = _artifact('master-fc-player-adbtuner-source-m3u', ext='m3u')
     if path is None:
         return Response(generate_fc_player_m3u({}, base_url=public_base_url(), gracenote=None,
-                                               with_drm_matches=True),
+                                               with_drm_matches=True, bridge_method='adbtuner'),
                         mimetype='application/x-mpegurl')
     return _send_feed_artifact(path, mimetype='application/x-mpegurl',
                                download_name='fastchannels-adbtuner-source.m3u')

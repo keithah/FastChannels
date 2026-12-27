@@ -44,6 +44,59 @@ DRM_BRIDGE_TRUSTED_SOURCES = frozenset({
 })
 
 
+# Bridge methods a source can be assigned to. A NULL/empty assignment (Auto)
+# keeps the old behaviour: every enabled method that can serve the source carries
+# its DRM channels. An explicit choice sends the source's DRM channels only to
+# that method's playlists and external-tuner API.
+BRIDGE_METHOD_KEYS = ('charon', 'external', 'prismcast', 'capture', 'hdmi', 'ah4c', 'adbtuner')
+PLAYER_METHODS = ('hdmi', 'ah4c', 'adbtuner')   # share the FastChannels Player callback route
+
+
+def source_bridge_method(source) -> str:
+    """This source's chosen bridge method key, or '' for Auto (all enabled methods)."""
+    if source is None:
+        return ''
+    value = (getattr(source, 'bridge_method', '') or '').strip().lower()
+    return value if value in BRIDGE_METHOD_KEYS else ''
+
+
+def source_uses_bridge(source, method: str | None) -> bool:
+    """Whether DRM channels of `source` belong in `method`'s output: Auto belongs in
+    every method, an explicit choice only in its own. method=None disables the check."""
+    return method is None or source_bridge_method(source) in ('', method)
+
+
+def wrong_bridge(source, *methods: str):
+    """A 409 for a play route of `methods` when `source` is assigned to another
+    bridge method, else None."""
+    if source_bridge_method(source) in ('', *methods):
+        return None
+    from flask import Response
+    return Response('This channel is assigned to another bridge method in FastChannels.\n',
+                    status=409, mimetype='text/plain')
+
+
+def method_serves_source(method: str, source_name: str | None) -> bool:
+    """Whether `method` can serve DRM channels from `source_name` at all.
+
+    Matches the Bridge page's coverage table: capture handles Linux-Chrome
+    sources except the incompatible ones; every other method refuses the
+    Capture-only sign-in sites; Player/external methods cover only the verified
+    trusted sources; browser methods cover every DRM-capable source.
+    """
+    if method not in BRIDGE_METHOD_KEYS or not source_name:
+        return False
+    from . import capture
+    if method != 'capture' and source_name in capture.SITE_SOURCES:
+        return False
+    if method == 'capture':
+        return source_name not in capture.INCOMPATIBLE_SOURCES
+    if method in PLAYER_METHODS or method == 'external':
+        return source_name in DRM_BRIDGE_TRUSTED_SOURCES
+    from .scrapers import registry
+    return source_name in registry.drm_capable_source_names()
+
+
 def _builtin_capture_serves(source_name: str) -> bool:
     """Built-in capture add-on (app/capture) installed and on, and this source's
     license server accepts Linux Chrome."""

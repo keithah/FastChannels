@@ -18,8 +18,20 @@ from ..timezone_utils import normalize_timezone_name, write_timezone_cache
 
 from .api_shared import _invalidate_and_refresh_xml
 from .api_dvr import _reconcile_drm_bridge_mode
+from ..url import public_base_url
 
 settings_bp = Blueprint('api_settings', __name__)
+
+
+def _is_own_bridge_playlist(url: str) -> bool:
+    """Whether url is this server's own bridge playlist, which would then read itself."""
+    target = urlsplit(url)
+    if not target.path.rstrip('/').endswith(('/channels.m3u8', '/m3u/bridge')):
+        return False
+    own = {urlsplit(u).netloc.lower() for u in (request.host_url, public_base_url()) if u}
+    loopback = (target.hostname in ('127.0.0.1', 'localhost', '::1', '0.0.0.0')
+                and str(target.port or 80) == str(request.environ.get('SERVER_PORT')))
+    return target.netloc.lower() in own or loopback
 
 
 def _normalize_server_url(value: str | None, default_port: int | None = None) -> str | None:
@@ -30,7 +42,10 @@ def _normalize_server_url(value: str | None, default_port: int | None = None) ->
     if '://' not in raw:
         raw = f'http://{raw}'
 
-    parsed = urlsplit(raw)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
     scheme = parsed.scheme or 'http'
     netloc = parsed.netloc or parsed.path
     path = parsed.path if parsed.netloc else ''
@@ -60,8 +75,12 @@ def _normalize_stream_url(value: str | None) -> str | None:
         return None
     if '://' not in raw:
         raw = f'http://{raw}'
-    parsed = urlsplit(raw)
-    if parsed.scheme not in {'http', 'https'} or not parsed.netloc:
+    try:
+        parsed = urlsplit(raw)
+        parsed.port   # raises on a port that is not a number
+    except ValueError:
+        return None
+    if parsed.scheme not in {'http', 'https'} or not parsed.hostname:
         return None
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path or '/', parsed.query, ''))
 
@@ -411,6 +430,14 @@ def app_settings():
             row.external_player_enabled = bool(data['external_player_enabled'])
             if row.external_player_enabled and not (row.external_player_token or '').strip():
                 row.external_player_token = fc_player_bridge.new_external_player_token()
+        if 'external_player_playlist_url' in data:
+            raw = data['external_player_playlist_url'] or ''
+            url = _normalize_stream_url(raw) if isinstance(raw, str) and not re.search(r'\s', raw.strip()) else None
+            if raw and not url:
+                return jsonify({'error': 'Invalid external tuner playlist URL.'}), 422
+            if url and _is_own_bridge_playlist(url):
+                return jsonify({'error': 'External tuner playlist URL cannot point at FastChannels itself.'}), 422
+            row.external_player_playlist_url = url
         if 'adbtuner_enabled' in data:
             row.adbtuner_enabled = bool(data['adbtuner_enabled'])
         if 'adbtuner_url' in data:
@@ -512,6 +539,7 @@ def _external_player_state(row) -> dict:
         'external_player_enabled': bool(from_env) or bool(row.external_player_enabled),
         'external_player_token': from_env or (row.external_player_token or ''),
         'external_player_token_source': 'env' if from_env else 'db',
+        'external_player_playlist_url': row.external_player_playlist_url or '',
     }
 
 

@@ -68,6 +68,10 @@ class SlingScraper(BaseScraper):
     # Sling Freestream channels use the CENC/Widevine bridge path.
     all_channels_require_drm_bridge = True
     license_url = 'https://p-drmwv.movetv.com/widevine/proxy'
+    # Safari's stream: SAMPLE-AES HLS keyed by skd://p-drmfp.movetv.com/fairplay/<key id>.
+    # The raw SPC goes to that address over https and the raw CKC comes back.
+    fairplay_enabled = True
+    fairplay_certificate_url = 'https://p-drmfp.movetv.com/fairplay/certificate'
     config_schema = [
         ConfigField('include_subscription_channels', 'Paid Sling account (premium channels)',
                     field_type='toggle', default='false',
@@ -248,12 +252,7 @@ class SlingScraper(BaseScraper):
         if not channel_guid:
             return raw_url
 
-        try:
-            payload = self._get_json(self._channel_schedule_url(channel_guid))
-        except requests.HTTPError as exc:
-            if exc.response is not None and exc.response.status_code == 404:
-                raise StreamDeadError(format_http_reason("[sling] channel not found", 404, channel_guid)) from exc
-            raise
+        payload = self._current_schedule(channel_guid)
 
         # schedule.qvt's own "what comes after this" pointer — its embedded timestamp
         # (.../<guid>/20260915200000/schedule.qvt) is the exact moment the current
@@ -273,6 +272,58 @@ class SlingScraper(BaseScraper):
             if url and "{" not in url and url.startswith("http"):
                 return url
         raise RuntimeError(f"No playable URL found for sling channel {channel_guid}")
+
+    def _current_schedule(self, channel_guid: str) -> dict[str, Any]:
+        try:
+            return self._get_json(self._channel_schedule_url(channel_guid))
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                raise StreamDeadError(format_http_reason("[sling] channel not found", 404, channel_guid)) from exc
+            raise
+
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        if not (raw_url or "").startswith("sling://"):
+            return None
+        channel_guid = raw_url.split("sling://", 1)[1].strip()
+        if not channel_guid:
+            return None
+
+        def mint():
+            playback = self._current_schedule(channel_guid).get("playback_info") or {}
+            template = (playback.get("m3u8_url_template") or "").strip()
+            if not template.startswith("http"):
+                return None
+            # The values watch.sling.com fills in on Safari: master_7_5_fairplay.m3u8.
+            manifest = (template.replace("http://", "https://", 1)
+                        .replace("$version$", "7").replace("$target_duration$", "5")
+                        .replace("$encryption_type$", "fairplay").replace("_$audio_type$", ""))
+            resp = self.session.get(manifest, timeout=20)
+            skd = re.search(r'URI="skd://([^"]+)"', resp.text or "") if resp.ok else None
+            if not skd:
+                return None
+            session = {
+                "manifest": manifest,
+                "license_url": "https://" + skd.group(1),
+                "license_headers": {
+                    "Origin": "https://watch.sling.com",
+                    "Referer": "https://watch.sling.com/",
+                    # The license server answers 403 without all three of these.
+                    "User-Id": self.config.get("subscriber_id") or str(uuid.uuid4()),
+                    "Env": "production",
+                    "Channel-Id": channel_guid,
+                },
+            }
+            # The manifest covers one schedule block (.../<start>/<end>Z/spanning_ads/);
+            # don't hand it out after the block ends.
+            end = re.search(r"/(\d{8}T\d{6})Z/[^/]+/master_", manifest)
+            if end:
+                block_end = datetime.strptime(end.group(1) + "+0000", "%Y%m%dT%H%M%S%z").timestamp()
+                session["expires_at"] = min(time.time() + 600, block_end)
+            return session
+
+        return self.fairplay_cached(f"sling:{channel_guid}", mint)
 
     def _get_json(self, url: str) -> dict[str, Any]:
         resp = self.session.get(url, timeout=30)

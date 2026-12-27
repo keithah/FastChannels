@@ -89,6 +89,14 @@ _BAM_PUBLIC_GRAPH = 'https://espn.api.edge.bamgrid.com/v1/public/graphql'
 _PLAYBACK_URL = 'https://espn.playback.edge.bamgrid.com/v7/playback/ctr-regular'
 _LICENSE_URL = 'https://playback.svcs.plus.espn.com/widevine/v1/channel/obtain-license'
 _EVENT_LICENSE_URL = 'https://playback.svcs.plus.espn.com/widevine/v1/obtain-license'
+# FairPlay (Safari): the web SDK builds the scenario as <encryption>-<quality>,
+# and its Safari config sets mediaQualityDefault "high" (Chrome's is "regular").
+# The license and certificate URLs are the SDK config's fairPlayLinearLicense,
+# fairPlayLicense and fairPlayCertificate; the body is the raw SPC, the reply the raw CKC.
+_FAIRPLAY_SCENARIO = 'cbcs-high'
+_FAIRPLAY_LICENSE_URL = 'https://playback.svcs.plus.espn.com/fairplay/v1/channel/obtain-license'
+_FAIRPLAY_EVENT_LICENSE_URL = 'https://playback.svcs.plus.espn.com/fairplay/v1/obtain-license'
+_FAIRPLAY_CERT_URL = 'https://playback-certs.bamgrid.com/static/v1.0/espn/fairplay.cer'
 _ONEID_TV_BASE = 'https://registerdisney.go.com/jgc/v6/client/ESPN-OTT.GC.ANDTV-PROD'
 
 
@@ -868,6 +876,8 @@ class ESPNScraper(BaseScraper):
     # Either sign-in (a tuple = any of these keys).
     audit_requires_config = [('refresh_token', 'adobe_client_id')]
     license_url = _LICENSE_URL
+    fairplay_enabled = True
+    fairplay_certificate_url = _FAIRPLAY_CERT_URL
     # Widevine-CENC on every channel — the HLS master looks clear to the generic
     # audit, so bridge from the first scrape rather than waiting for detection.
     all_channels_require_drm_bridge = True
@@ -1140,20 +1150,20 @@ class ESPNScraper(BaseScraper):
             return fallback
         raise RuntimeError(f'ESPN: no airing found for {network_id}')
 
-    def _mint(self, network_id: str) -> dict:
+    def _mint(self, network_id: str, fairplay: bool = False) -> dict:
         airing = self._current_airing(network_id)
         playback_id = airing['source']['playbackId']
         tve = bool(self.config.get('adobe_client_id')) and NETWORKS.get(network_id, {}).get('tve')
         if self.config.get('refresh_token'):
             try:
-                return self._mint_playback(playback_id, network_id)
+                return self._mint_playback(playback_id, network_id, fairplay)
             except (TVENotAuthorizedError, ESPNAuthError):
                 if not tve:
                     raise
                 # The account's plan doesn't cover it (or its session lapsed):
                 # the TV-provider sign-in may still.
         if tve:
-            return self._mint_tve(playback_id, airing, network_id)
+            return self._mint_tve(playback_id, airing, network_id, fairplay)
         if self.config.get('adobe_client_id'):
             raise TVENotAuthorizedError(f'ESPN: {NETWORKS.get(network_id, {}).get("name", network_id)} '
                                         'needs an ESPN plan; a TV-provider sign-in doesn\'t include it')
@@ -1168,6 +1178,15 @@ class ESPNScraper(BaseScraper):
         cached = streams.get(EVENT_CHANNEL_PREFIX + airing_id)
         if cached and time.time() - float(cached.get('cached_at', 0)) < _STREAM_CACHE_TTL:
             return cached['manifest_url']
+        # Events use the non-channel license route; /channel/ 400s with
+        # content-key.invalid-linear-key for them (confirmed 2026-09-26).
+        entry = self._mint_airing(airing_id)
+        entry['license_url'] = _EVENT_LICENSE_URL
+        streams[EVENT_CHANNEL_PREFIX + airing_id] = entry
+        self._update_cache('espn_streams', streams)
+        return entry['manifest_url']
+
+    def _mint_airing(self, airing_id: str, fairplay: bool = False) -> dict:
         r = self.session.post(_WATCH_API, params={'apiKey': _WATCH_API_KEY, 'features': 'pbov7'},
                               headers={'User-Agent': _UA, 'Origin': 'https://www.espn.com'},
                               json={'query': 'query($id:ID!){ airing(id:$id, countryCode:"us", deviceType:SETTOP, tz:"UTC"){ id name authTypes network{ adobeResource } source{ playbackId } } }',
@@ -1176,15 +1195,9 @@ class ESPNScraper(BaseScraper):
         pid = (airing.get('source') or {}).get('playbackId')
         if not pid:
             raise RuntimeError(f'ESPN: no playbackId for airing {airing_id}')
-        # Events use the non-channel license route; /channel/ 400s with
-        # content-key.invalid-linear-key for them (confirmed 2026-09-26).
-        entry = self._mint_event(pid, airing)
-        entry['license_url'] = _EVENT_LICENSE_URL
-        streams[EVENT_CHANNEL_PREFIX + airing_id] = entry
-        self._update_cache('espn_streams', streams)
-        return entry['manifest_url']
+        return self._mint_event(pid, airing, fairplay)
 
-    def _mint_event(self, playback_id: str, airing: dict) -> dict:
+    def _mint_event(self, playback_id: str, airing: dict, fairplay: bool = False) -> dict:
         """Like _mint: the ESPN account first, then the TV-provider sign-in for
         MVPD events (ACC Extra, SEC Plus), minted against the event network's
         Adobe resource ('acc'/'sec')."""
@@ -1193,12 +1206,12 @@ class ESPNScraper(BaseScraper):
                and 'MVPD' in (airing.get('authTypes') or []))
         if self.config.get('refresh_token'):
             try:
-                return self._mint_playback(playback_id, f'airing {airing.get("id")}')
+                return self._mint_playback(playback_id, f'airing {airing.get("id")}', fairplay)
             except (TVENotAuthorizedError, ESPNAuthError):
                 if not tve:
                     raise
         if tve:
-            return self._mint_tve(playback_id, airing, resource)
+            return self._mint_tve(playback_id, airing, resource, fairplay)
         if self.config.get('adobe_client_id'):
             # Not-authorized rather than signed-out, so the audit drops it.
             raise TVENotAuthorizedError('ESPN: this event needs an ESPN+ account; '
@@ -1211,7 +1224,7 @@ class ESPNScraper(BaseScraper):
         return entry.get('license_url') or cls.license_url
 
     @staticmethod
-    def _playback_body(playback_id: str) -> dict:
+    def _playback_body(playback_id: str, fairplay: bool = False) -> dict:
         return {
             'playbackId': playback_id,
             'playback': {
@@ -1219,7 +1232,7 @@ class ESPNScraper(BaseScraper):
                     'resolution': {'max': ['1920x1080']}, 'protocol': 'HTTPS',
                     'assetInsertionStrategies': {'point': 'SGAI', 'range': 'SGAI'},
                     'playbackInitiationContext': 'ONLINE', 'frameRates': [60],
-                    'videoSegmentTypes': ['FMP4'], 'encryption': ['ctr'],
+                    'videoSegmentTypes': ['FMP4'], 'encryption': ['cbcs' if fairplay else 'ctr'],
                     'codecs': {'video': ['h.264'], 'audio': [{'name': 'aac', 'muxed': False}]},
                     'maxSlideDuration': '4_HOUR', 'supportsPlaylistFiltering': True, 'iframe': False,
                 },
@@ -1232,7 +1245,11 @@ class ESPNScraper(BaseScraper):
             'targeting': {'device': {'deviceOsName': 'windows', 'playerFrameworkName': 'HiVE-DMP'}},
         }
 
-    def _post_playback(self, url: str, body: dict, token: str) -> requests.Response:
+    def _post_playback(self, url: str, playback_id: str, token: str, fairplay: bool = False,
+                       **extra) -> requests.Response:
+        if fairplay:
+            url = url.removesuffix('ctr-regular') + _FAIRPLAY_SCENARIO
+        body = {**self._playback_body(playback_id, fairplay), **extra}
         return self.session.post(url, json=body, timeout=20, headers={
             **_BAM_HEADERS, 'Authorization': 'Bearer ' + token,
             'Content-Type': 'application/json', 'Accept': 'application/vnd.media-service+json',
@@ -1240,12 +1257,12 @@ class ESPNScraper(BaseScraper):
             'x-request-id': str(uuid.uuid4()),
         })
 
-    def _mint_playback(self, playback_id: str, label: str) -> dict:
+    def _mint_playback(self, playback_id: str, label: str, fairplay: bool = False) -> dict:
         access_token = self._access_token()
-        r = self._post_playback(_PLAYBACK_URL, self._playback_body(playback_id), access_token)
+        r = self._post_playback(_PLAYBACK_URL, playback_id, access_token, fairplay)
         return self._parse_playback(r, label, 'account')
 
-    def _mint_tve(self, playback_id: str, airing: dict, label: str) -> dict:
+    def _mint_tve(self, playback_id: str, airing: dict, label: str, fairplay: bool = False) -> dict:
         """Mint through the TV-provider sign-in: anonymous BAM token + tveAuth."""
         anon = self._anon_access_token()
         resource = ("<rss version='2.0' xmlns:media='http://search.yahoo.com/mrss/'><channel>"
@@ -1254,12 +1271,11 @@ class ESPNScraper(BaseScraper):
                     "<media:rating scheme='urn:v-chip'></media:rating></item></channel></rss>")
         fingerprint = base64.b64encode(self.config['adobe_device_fingerprint'].encode()).decode()
         for attempt in range(2):
-            body = {**self._playback_body(playback_id), 'tveAuth': {
+            r = self._post_playback(_TVE_PLAYBACK_URL, playback_id, anon, fairplay, tveAuth={
                 'tokenType': 'ADOBE', 'resource': resource,
                 'accessToken': self._adobe_access_token(force=attempt > 0),
                 'deviceIdentifier': 'fingerprint ' + fingerprint, 'mvpd': self.config['adobe_mvpd'],
-            }}
-            r = self._post_playback(_TVE_PLAYBACK_URL, body, anon)
+            })
             # 401 adobe-pass-unauthorized: usually just a stale client token.
             rejected = r.status_code == 401 and _error(r).get('code') == 'adobe-pass-unauthorized'
             if not rejected:
@@ -1310,6 +1326,36 @@ class ESPNScraper(BaseScraper):
         streams[network_id] = self._mint(network_id)
         self._update_cache('espn_streams', streams)
         return streams[network_id]['manifest_url']
+
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        event = (raw_url or '').startswith(EVENT_STREAM_PREFIX)
+        if event:
+            key = raw_url[len(EVENT_STREAM_PREFIX):].split('?', 1)[0]
+            if not re.fullmatch(r'[0-9a-fA-F-]{36}', key):
+                return None
+        else:
+            key = (raw_url or '').removeprefix(SCHEME)
+            if key not in NETWORKS:
+                return None
+
+        def mint():
+            minted = self._mint_airing(key, fairplay=True) if event else self._mint(key, fairplay=True)
+            # Same headers as the Widevine license: the BAM token the stream
+            # was minted with (no "Bearer ") and its rights context.
+            token = self.config.get('anon_access_token' if minted['license_auth'] == 'anon' else 'access_token')
+            return {
+                'manifest': minted['manifest_url'],
+                'license_url': _FAIRPLAY_EVENT_LICENSE_URL if event else _FAIRPLAY_LICENSE_URL,
+                'license_headers': {
+                    **_BAM_HEADERS,
+                    'Authorization': token,
+                    'x-playback-rights-authorization': minted['rights_ctx'],
+                },
+            }
+
+        return self.fairplay_cached(f'espn:{"airing:" if event else ""}{key}', mint)
 
     def audit_resolve(self, raw_url: str) -> str:
         if raw_url.startswith(EVENT_STREAM_PREFIX):

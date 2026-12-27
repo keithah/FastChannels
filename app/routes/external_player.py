@@ -23,7 +23,7 @@ import logging
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from .. import fc_player_bridge
-from ..drm_bridge import DRM_BRIDGE_TRUSTED_SOURCES
+from ..drm_bridge import DRM_BRIDGE_TRUSTED_SOURCES, source_uses_bridge
 from ..models import Channel, Source
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,7 @@ def _catalog_channels() -> list:
     return [
         ch for ch in _build_channel_query({}, activity='drm_bridge').all()
         if ch.source and ch.source.name in DRM_BRIDGE_TRUSTED_SOURCES and not _is_retired(ch)
+        and source_uses_bridge(ch.source, 'external')
     ]
 
 
@@ -95,7 +96,7 @@ def _catalog_channel(source_name: str, channel_id: str):
     from ..generators.m3u import bridge_only_clause
     if source_name not in DRM_BRIDGE_TRUSTED_SOURCES:
         return None
-    return (Channel.query.join(Source)
+    channel = (Channel.query.join(Source)
             .filter(Source.name == source_name,
                     Channel.source_channel_id == channel_id,
                     Source.is_enabled == True,
@@ -105,6 +106,7 @@ def _catalog_channel(source_name: str, channel_id: str):
                     Channel.stream_url != None,
                     bridge_only_clause())
             .first())
+    return channel if channel and source_uses_bridge(channel.source, 'external') else None
 
 
 @external_player_bp.post('/prepare')

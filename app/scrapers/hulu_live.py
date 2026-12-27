@@ -34,6 +34,7 @@ stream limit for ~2 minutes, so there's no stream audit.
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -260,6 +261,10 @@ class HuluLiveScraper(BaseScraper):
     scrape_interval = 360
     epg_quality = 'full'
     license_url = LICENSE_BASE
+    # The SPC goes up as base64 and the CKC comes back as base64.
+    fairplay_enabled = True
+    fairplay_fields = {'req_data': '{CHA-B64}', 'license_headers': {'Content-Type': 'application/octet-stream'}}
+    fairplay_ckc = 'base64'
     all_channels_require_drm_bridge = True
     # Each playlist call holds a stream slot for ~2 minutes: no audit, and no
     # manifest probe after a tune.
@@ -597,6 +602,42 @@ class HuluLiveScraper(BaseScraper):
             self._update_cache('dash_cache', {cid: {'license_url': data['wv_server'], 'cached_at': time.time()}})
         logger.info('[hulu_live] tuned %s (%s)', cid, data.get('content_eab_id', '')[:60])
         return data['stream_url']
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        if not (raw_url or '').startswith(SCHEME):
+            return None
+        cid = raw_url[len(SCHEME):]
+
+        def mint():
+            lat, lon = self._latlon()
+            device = self.config.get('device_identifier') or uuid.uuid4().hex.upper()
+            if not self.config.get('device_identifier'):
+                self._update_config('device_identifier', device)
+            payload = copy.deepcopy(_PLAYBACK)
+            payload['drm'] = {'values': [{'type': 'FAIRPLAY'}], 'selection_mode': 'ALL'}
+            payload['manifest']['type'] = 'HLS'
+            payload['segments'] = {'values': [
+                {'type': 'FMP4', 'encryption': {'mode': 'CBCS', 'type': 'CENC'}, 'https': True}
+            ], 'selection_mode': 'ONE'}
+            body = {
+                'device_identifier': device, 'deejay_device_id': _WEB_DEEJAY_ID, 'version': 1,
+                'all_cdn': True, 'content_eab_id': self._current_eab(cid), 'channel_id': cid,
+                'play_intent': 'live', 'lat': lat, 'long': lon, 'region': 'US', 'language': 'en',
+                'guid': device, 'unencrypted': True, 'xlink_support': False,
+                'interface_version': '1.15.1', 'network_mode': 'wifi', 'playback': payload,
+            }
+            r = self._request('POST', PLAYLIST, timeout=_PLAY_TIMEOUT, json=body)
+            try:
+                data = r.json() or {}
+            except ValueError:
+                data = {}
+            if r.status_code != 200 or not data.get('stream_url') or not data.get('fp_server'):
+                code, message = data.get('code') or '', data.get('message') or r.text[:200]
+                raise RuntimeError(f'Hulu + Live TV FairPlay: HTTP {r.status_code} {message} ({code})')
+            return {'manifest': data['stream_url'], 'license_url': data['fp_server'],
+                    'certificate_url': data.get('fp_cert') or ''}
+
+        return self.fairplay_cached(f'hulu_live:{cid}', mint)
 
     def live_manifest(self, raw_url: str, hd: bool = False) -> str:
         """A full, current MPD for a channel, for players to poll.
