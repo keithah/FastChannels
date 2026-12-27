@@ -46,7 +46,10 @@ _CATEGORY = {
 
 _SESSION_MARGIN = 300         # re-create the anonymous user this long before expiry
 _VIDEO_TOKEN_MARGIN = 3600    # video tokens last ~24 h
-_FAIRPLAY_LIFE = 3600         # the play answer's signed URLs last ~3 h
+# A FairPlay session is kept only long enough to pair a tune's manifest with its
+# key request: the manifest carries that tune's ad stream id, so it is not handed
+# to later viewers the way the ~3 h signed URLs would allow.
+_FAIRPLAY_LIFE = 300
 
 
 class ViXScraper(BaseScraper):
