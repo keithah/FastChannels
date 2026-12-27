@@ -2000,6 +2000,8 @@ class RokuScraper(BaseScraper):
     @classmethod
     def fairplay_supported_for(cls, ch) -> bool:
         # Most Roku channels are clear HLS; the stream audit flags the protected ones.
+        # A new channel is not probed at scrape time (Roku is 403-sensitive, see
+        # probe_new_channels_for_drm on Fubo), so it has no FairPlay until its first audit.
         return bool(getattr(ch, "requires_drm_bridge", False))
 
     def resolve_fairplay(self, raw_url: str) -> dict | None:
