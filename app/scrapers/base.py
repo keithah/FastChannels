@@ -903,6 +903,9 @@ class BaseScraper(ABC):
     # and the credentials on the server; fairplay=direct hands the player the
     # service's own URLs with a session's license_headers. See docs/fairplay.md.
     fairplay_enabled = False
+    # True where most channels are clear HLS: only a channel flagged as needing a
+    # DRM bridge (by the stream audit or a DRM probe) has a FairPlay stream.
+    fairplay_protected_only = False
     # False when the license request cannot be written as a template (signed over
     # its body, say) or its headers must stay here: players always get the proxy.
     fairplay_direct_supported = True
@@ -921,7 +924,8 @@ class BaseScraper(ABC):
     def fairplay_supported_for(cls, ch) -> bool:
         """Whether this channel has a FairPlay stream.
         Override in scrapers where only some channels are protected."""
-        return bool(cls.fairplay_enabled)
+        return bool(cls.fairplay_enabled and (
+            not cls.fairplay_protected_only or getattr(ch, 'requires_drm_bridge', False)))
 
     @classmethod
     def _fairplay_request(cls) -> dict:
