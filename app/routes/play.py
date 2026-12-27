@@ -3662,34 +3662,49 @@ def fairplay_license(source_name: str):
                        source_name, channel_id)
         abort(502)
     cfg = {**(channel.source.config or {}), **scraper.cache}
-    try:
-        upstream_body, headers = scraper_cls.prepare_fairplay_license_request(
-            body, cfg, session, channel_id=channel_id)
-        headers = dict(headers or {})
-        headers.setdefault('Content-Type', 'application/octet-stream')
-        r = _requests.post(session['license_url'], data=upstream_body, headers=headers, timeout=20)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning('[fairplay-license] request failed source=%s channel=%s: %s', source_name, channel_id, exc)
-        abort(502)
+
     def _rejected(status):
+        """What the source drops after a refusal (e.g. an identity that is no longer good)."""
         try:
             updates = scraper_cls.fairplay_license_rejected(status, cfg, channel_id)
             if updates:
                 persist_source_cache_updates(channel.source_id, updates, wait=False)
+            return updates
         except Exception as exc:  # noqa: BLE001 - clean-up never changes the answer
             logger.warning('[fairplay-license] %s rejection clean-up failed: %s', source_name, exc)
+            return None
 
-    if r.status_code >= 400:
-        logger.warning('[fairplay-license] %s channel=%s upstream HTTP %s (%.200s)',
-                       source_name, channel_id, r.status_code, r.content or b'')
-        _rejected(r.status_code)
-        abort(502)
-    try:
-        response_bytes = scraper_cls.process_fairplay_license_response(r.content, session)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning('[fairplay-license] unwrap failed source=%s channel=%s: %s', source_name, channel_id, exc)
-        _rejected(200)
-        abort(502)
+    # A refusal that makes the source drop something it kept is tried once more
+    # without it, in this same request: the player's SPC is still good, and a
+    # player with no second stream to fall to would otherwise fail its first play.
+    for attempt in (1, 2):
+        try:
+            upstream_body, headers = scraper_cls.prepare_fairplay_license_request(
+                body, cfg, session, channel_id=channel_id)
+            headers = dict(headers or {})
+            headers.setdefault('Content-Type', 'application/octet-stream')
+            r = _requests.post(session['license_url'], data=upstream_body, headers=headers, timeout=20)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('[fairplay-license] request failed source=%s channel=%s: %s', source_name, channel_id, exc)
+            abort(502)
+        status, response_bytes = r.status_code, None
+        if status >= 400:
+            logger.warning('[fairplay-license] %s channel=%s upstream HTTP %s (%.200s)',
+                           source_name, channel_id, status, r.content or b'')
+        else:
+            try:
+                response_bytes = scraper_cls.process_fairplay_license_response(r.content, session)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('[fairplay-license] unwrap failed source=%s channel=%s: %s',
+                               source_name, channel_id, exc)
+        if response_bytes is not None:
+            break
+        dropped = _rejected(status)
+        if attempt == 2 or not dropped:
+            abort(502)
+        cfg = {**cfg, **dropped}
+        logger.info('[fairplay-license] %s channel=%s trying once more without %s',
+                    source_name, channel_id, ', '.join(sorted(dropped)))
     return Response(response_bytes, mimetype='application/octet-stream')
 
 
