@@ -493,6 +493,46 @@ def inspect_channel(channel_id):
         return jsonify({'status': 'error', 'detail': str(e)})
 
 
+def _bridge_play_url(ch, settings) -> str | None:
+    """This server's bridge route for a DRM channel, following its source's bridge
+    method: a route of another method answers 409. Auto keeps the old order (HDMI
+    player, then PrismCast). None when the chosen method is off, cannot play the
+    channel, or has no route here (ADBTuner, external tuners)."""
+    from urllib.parse import quote
+    from .. import fc_player_bridge
+    from ..drm_bridge import DRM_BRIDGE_TRUSTED_SOURCES, source_bridge_method
+    source_name = ch.source.name
+    enc = quote(ch.source_channel_id, safe='')
+    trusted = source_name in DRM_BRIDGE_TRUSTED_SOURCES
+
+    def _route(method: str) -> str | None:
+        if method == 'hdmi':
+            if trusted and fc_player_bridge.hdmi_bridge_active(settings):
+                return f'/play/fc-player/{source_name}/{enc}.m3u8'
+        elif method == 'ah4c':
+            # play_auto sends the tune on to ah4c, as it does for Channels DVR.
+            if trusted and fc_player_bridge.ah4c_bridge_active(settings):
+                return f'/play/auto/{source_name}/{enc}.m3u8'
+        elif method == 'prismcast':
+            if settings.prismcast_capture_configured():
+                return f'/play/prismcast/{ch.id}.ts'
+        elif method == 'capture':
+            from .play import _capture_can_take
+            if _capture_can_take(ch, source_name):
+                return f'/play/capture/{ch.id}.m3u8'
+        elif method == 'charon':
+            from ..generators.m3u import _prismcast_capturable
+            if settings.charon_capture_configured() and _prismcast_capturable(ch):
+                return f'/play/charon/{ch.id}.ts'
+        return None
+
+    chosen = source_bridge_method(ch.source)
+    for method in ((chosen,) if chosen else ('hdmi', 'prismcast')):
+        if url := _route(method):
+            return url
+    return None
+
+
 def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
     """
     Resolve playback URLs and mode for a channel.
@@ -835,17 +875,7 @@ def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
     # bridge is actually configured so "Open in VLC"/"Open in New Tab" hand back
     # something playable instead of a black screen.
     if getattr(ch, 'requires_drm_bridge', False) and ch.source and ch.source.name and ch.source_channel_id:
-        from ..drm_bridge import DRM_BRIDGE_TRUSTED_SOURCES as _DRM_TRUSTED
-        from .. import fc_player_bridge as _fc_player_bridge
-        from urllib.parse import quote as _quote
-        _settings = AppSettings.get()
-        if (
-            ch.source.name in _DRM_TRUSTED
-            and _fc_player_bridge.hdmi_bridge_active(_settings)
-        ):
-            play_url = f'/play/fc-player/{ch.source.name}/{_quote(ch.source_channel_id, safe="")}.m3u8'
-        elif _settings.prismcast_capture_configured():
-            play_url = f'/play/prismcast/{ch.id}.ts'
+        play_url = _bridge_play_url(ch, AppSettings.get()) or play_url
 
     # True exactly when the URL the watch page will actually use
     # (info.get('preview_url') or info.get('play_url')) is the fc-player bridge URL —
