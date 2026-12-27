@@ -870,11 +870,10 @@ class DirectvScraper(BaseScraper):
     # the account's tokens; see resolve_fairplay.
     fairplay_enabled = True
     fairplay_fields = {
-        'req_data': base64.b64encode(b'{"spc":"{CHA-B64}","key":"{SKD-ID}"}').decode('ascii'),
+        'req_data': '{"spc":"{CHA-B64}","key":"{SKD-ID}"}',
         'license_headers': {'Content-Type': 'application/json'},
     }
-    fairplay_unwrapper = 'json,base64'
-    fairplay_unwrapper_params = {'path_data': 'licenseData/0'}
+    fairplay_ckc = 'json:licenseData/0'
     stream_audit_enabled  = True
     # Email + password, or a code sign-in session (which stores neither).
     audit_requires_config = [('username', 'refresh_token'), ('password', 'refresh_token')]
@@ -1545,19 +1544,18 @@ class DirectvScraper(BaseScraper):
                 cls._fairplay_headers(config))
 
     @classmethod
-    def process_fairplay_license_response(cls, response_bytes: bytes, session: dict | None = None) -> bytes:
+    def fairplay_license(cls, body: bytes, config: dict, session: dict,
+                         channel_id: str | None = None) -> bytes:
         try:
-            return super().process_fairplay_license_response(response_bytes, session)
-        except Exception:  # noqa: BLE001 - not the JSON a license comes in
-            raise RuntimeError(f'DirecTV Stream: FairPlay license refused: {response_bytes[:200]!r}') from None
-
-    @classmethod
-    def fairplay_license_rejected(cls, status: int, config: dict, channel_id: str | None = None) -> dict | None:
-        # A refusal may mean the identity cookie was revoked early: the next request
-        # activates again instead of reusing it until it expires.
-        if status in (200, 401, 403) and config.get('directv_fairplay_identity'):
-            return {'directv_fairplay_identity': None}
-        return None
+            return super().fairplay_license(body, config, session, channel_id)
+        except Exception:  # noqa: BLE001
+            if not cls._fairplay_identity(config):
+                raise
+            # The kept identity cookie may have been revoked early ("DRM Device ID
+            # mismatch"): activate again with this SPC, once, in the same request.
+            logger.info('[directv] FairPlay license refused; activating again')
+            return super().fairplay_license(body, {**config, 'directv_fairplay_identity': None},
+                                            session, channel_id)
 
     # ── DRM / license support ────────────────────────────────────────────────
 

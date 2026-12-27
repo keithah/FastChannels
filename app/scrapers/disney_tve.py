@@ -417,7 +417,6 @@ class DisneyTVEScraper(MvpdCooldownMixin, BaseScraper):
             return {
                 'manifest': minted['manifest_url'],
                 'license_url': _FAIRPLAY_LICENSE_URL,
-                'certificate_url': _FAIRPLAY_CERT_URL,
                 'license_headers': {
                     **_BAM_HEADERS,
                     'Authorization': minted['token'],

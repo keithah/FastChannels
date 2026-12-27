@@ -546,10 +546,10 @@ class NbcTveScraper(MvpdCooldownMixin, BaseScraper):
     # `spc=<base64 SPC>&assetId=<skd:// host>`, and the CKC base64 in the answer.
     fairplay_enabled = True
     fairplay_fields = {
-        'req_data': base64.b64encode(b'spc={CHA-B64}&assetId={SKD-HOST}').decode('ascii'),
+        'req_data': 'spc={CHA-B64}&assetId={SKD-HOST}',
         'license_headers': {'Content-Type': 'text/plain'},
     }
-    fairplay_unwrapper = 'base64'
+    fairplay_ckc = 'base64'
     fairplay_certificate_url = FAIRPLAY_CERT_URL
     config_schema = [
         ConfigField(

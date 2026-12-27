@@ -122,10 +122,10 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
     all_channels_require_drm_bridge = True
     fairplay_enabled = True
     fairplay_fields = {
-        'req_data': base64.b64encode(b'spc={CHA-B64}').decode('ascii'),
+        'req_data': 'spc={CHA-B64}',
         'license_headers': {'Content-Type': 'application/x-www-form-urlencoded'},
     }
-    fairplay_unwrapper = 'base64'
+    fairplay_ckc = 'base64'
 
     def __init__(self, config: dict | None = None):
         super().__init__(config)

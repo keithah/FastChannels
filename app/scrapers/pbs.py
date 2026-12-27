@@ -517,7 +517,7 @@ class PBSScraper(BaseScraper):
         # The proxy answers HTTP 200 with a JSON error; see is_license_error_response.
         if cls.is_license_error_response(response_bytes):
             raise RuntimeError(f"PBS FairPlay license refused: {response_bytes[:200]!r}")
-        return response_bytes
+        return super().process_fairplay_license_response(response_bytes, session)
 
     # ── DRM (Widevine) bridge support ───────────────────────────────────────
     #

@@ -2754,28 +2754,24 @@ async function saveExternalPlayerPlaylistUrl() {
 }
 
 async function saveSourceBridge(select) {
-  const sourceId = select?.dataset?.sourceId;
-  if (!sourceId) return;
-  const status = document.getElementById('source-bridge-status-' + sourceId);
-  const previous = select.dataset.saved ?? '';
+  const status = document.getElementById('source-bridge-status-' + select.dataset.sourceId);
   select.disabled = true;
-  if (status) status.textContent = 'Saving…';
+  status.textContent = 'Saving…';
   try {
-    const response = await fetch(`/api/sources/${sourceId}`, {
+    const r = await fetch(`/api/sources/${select.dataset.sourceId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ bridge_method: select.value }),
     });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
     select.dataset.saved = select.value;
-    if (status) { status.textContent = 'Saved'; setTimeout(() => { status.textContent = ''; }, 1200); }
+    status.textContent = 'Saved';
   } catch (e) {
-    select.value = previous;
-    if (status) { status.textContent = '✕ ' + e.message; setTimeout(() => { status.textContent = ''; }, 4000); }
-    console.error('Failed to save source bridge method:', e);
+    select.value = select.dataset.saved;
+    status.textContent = '✕ ' + e.message;
   } finally {
     select.disabled = false;
+    setTimeout(() => { status.textContent = ''; }, 4000);
   }
 }
 

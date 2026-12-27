@@ -1140,10 +1140,8 @@ class AmazonSportsScraper(AmazonPrimeFreeScraper, BaseScraper):
     fairplay_license_url = 'https://atv-ps.amazon.com/playback/drm/GetFairPlayLicense'
 
     def resolve_fairplay(self, raw_url: str) -> dict | None:
-        if not (raw_url or '').startswith('primefree://'):
-            return super().resolve_fairplay(raw_url)
-        group_id = raw_url[len('primefree://'):]
-        self._ensure_live_action(group_id)
+        if (raw_url or '').startswith('primefree://'):
+            self._ensure_live_action(raw_url[len('primefree://'):])
         return super().resolve_fairplay(raw_url)
 
     def resolve(self, raw_url: str) -> str:

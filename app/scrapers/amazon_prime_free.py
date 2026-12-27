@@ -14,7 +14,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from . import stream_pin
-from .base import BaseScraper, ChannelData, ConfigField, ProgramData, infer_language_from_metadata
+from .base import BaseScraper, ChannelData, ConfigField, ProgramData, SAFARI_UA, infer_language_from_metadata
 from .category_utils import infer_category_from_name
 from ..gracenote_map import resolve_gracenote
 
@@ -29,8 +29,6 @@ def _title_key(text: str) -> str:
 # proxy (/play/<source>/<id>/dash.mpd, /play/<source>/license).
 AMAZON_DRM_SOURCES = frozenset({'amazon_prime_free', 'amazon_sports'})
 
-_SAFARI_UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 '
-              '(KHTML, like Gecko) Version/18.0 Safari/605.1.15')
 
 
 class AmazonPrimeFreeScraper(BaseScraper):
@@ -63,13 +61,11 @@ class AmazonPrimeFreeScraper(BaseScraper):
     fairplay_enabled = True
     fairplay_license_url = 'https://atv-ps.amazon.com/playback/drm-linear/GetFairPlayLicense'
     fairplay_fields = {
-        'req_data': base64.b64encode(
-            b'{"licenseChallenge":"{CHA-B64}"}').decode('ascii'),
+        'req_data': '{"licenseChallenge":"{CHA-B64}"}',
         'content_id': '{SKD}',
         'license_headers': {'Content-Type': 'text/plain'},
     }
-    fairplay_unwrapper = 'json,base64'
-    fairplay_unwrapper_params = {'path_data': 'fairPlayLicense/license'}
+    fairplay_ckc = 'json:fairPlayLicense/license'
     kodi_props = {
         'inputstream': 'inputstream.adaptive',
         'inputstream.adaptive.manifest_type': 'mpd',
@@ -282,7 +278,7 @@ class AmazonPrimeFreeScraper(BaseScraper):
             'Content-Type': 'text/plain',
             'Origin': 'https://www.amazon.com',
             'Referer': 'https://www.amazon.com/',
-            'User-Agent': _SAFARI_UA,
+            'User-Agent': SAFARI_UA,
         }
 
     # The player's GetLivePlaybackResources returns a *coherent* session: manifest URLs,
@@ -354,7 +350,7 @@ class AmazonPrimeFreeScraper(BaseScraper):
             return None
         cookie = config.get('cookie_header', '') or ''
         device_id = config.get('prs_device_id', '') or ''
-        ua = (_SAFARI_UA if fairplay else
+        ua = (SAFARI_UA if fairplay else
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36')
         params = {
@@ -638,24 +634,9 @@ class AmazonPrimeFreeScraper(BaseScraper):
             return raw_url
 
         station_id = raw_url[len("primefree://"):]
-        # The scrape may drop a channel's free playback envelope while the
-        # channel row and a previously resolved manifest are still cached.
-        # That manifest cannot be licensed without the matching envelope.
-        pe = self._channel_pe_for({**self.config, **self.cache}, station_id)
+        pe = self._current_pe(station_id)
         if not pe:
-            logger.warning("[%s] no current playback envelope for %s",
-                           self.source_name, station_id[:40])
             return None
-        pe_entry = self._channel_pe.get(station_id) or {}
-        known_expiry = float(pe_entry.get('expiry') or 0) / 1000
-        if pe_entry and (pe_entry.get('pe') != pe
-                         or (known_expiry and known_expiry <= time.time() + 60)):
-            # enrichItemMetadata returned a fresh envelope. Reuse it for the
-            # following manifest polls and the license proxy's SHT request.
-            refreshed = {**pe_entry, 'pe': pe, 'expiry': int((time.time() + 300) * 1000)}
-            self._channel_pe[station_id] = refreshed
-            self._update_cache('channel_pe', {**(self.cache.get('channel_pe') or {}),
-                                              station_id: refreshed})
         pe_fingerprint = hashlib.sha256(pe.encode('utf-8')).hexdigest()[:16]
         cache_key = self._stream_cache_key(station_id)
         # A URL being played is kept past its TTL and envelope changes.
@@ -693,57 +674,57 @@ class AmazonPrimeFreeScraper(BaseScraper):
         logger.warning("[%s] could not resolve live stream for %s", self.source_name, station_id[:40])
         return None
 
-    def resolve_fairplay(self, raw_url: str) -> dict | None:
-        if not (raw_url or '').startswith("primefree://"):
-            return None
-        station_id = raw_url[len("primefree://"):]
-        state = {**self.config, **self.cache}
-        pe = self._channel_pe_for(state, station_id)
+    def _current_pe(self, station_id: str) -> str | None:
+        """The channel's playback envelope, None when it has none now.
+        The scrape may drop a channel's free playback envelope while the
+        channel row and a previously resolved manifest are still cached.
+        That manifest cannot be licensed without the matching envelope."""
+        pe = self._channel_pe_for({**self.config, **self.cache}, station_id)
         if not pe:
-            logger.warning("[%s] no current playback envelope for FairPlay %s",
+            logger.warning("[%s] no current playback envelope for %s",
                            self.source_name, station_id[:40])
             return None
         pe_entry = self._channel_pe.get(station_id) or {}
         known_expiry = float(pe_entry.get('expiry') or 0) / 1000
         if pe_entry and (pe_entry.get('pe') != pe
                          or (known_expiry and known_expiry <= time.time() + 60)):
+            # enrichItemMetadata returned a fresh envelope. Reuse it for the
+            # following manifest polls and the license proxy's SHT request.
             refreshed = {**pe_entry, 'pe': pe, 'expiry': int((time.time() + 300) * 1000)}
             self._channel_pe[station_id] = refreshed
             self._update_cache('channel_pe', {**(self.cache.get('channel_pe') or {}),
                                               station_id: refreshed})
+        return pe
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        if not (raw_url or '').startswith("primefree://"):
+            return None
+        station_id = raw_url[len("primefree://"):]
+        pe = self._current_pe(station_id)
+        if not pe:
+            return None
+        state = {**self.config, **self.cache}
 
         def mint():
             data = self._get_live_playback_resources(state, station_id, pe, fairplay=True)
             if not data:
                 raise RuntimeError(f'{self.source_name}: no FairPlay playback response for {station_id}')
             result = (data.get('livePlaybackUrls') or {}).get('result') or {}
-            url_sets = result.get('urlSets') or []
-            if isinstance(url_sets, dict):
-                items = list(url_sets.values())
-            elif isinstance(url_sets, list):
-                items = url_sets
-            else:
-                items = []
+            sets = result.get('urlSets') or []
+            sets = list(sets.values()) if isinstance(sets, dict) else sets
             default_id = result.get('defaultUrlSetId')
-            manifest = None
-            for item in sorted(items, key=lambda x: (x or {}).get('urlSetId') != default_id):
-                url = (((item or {}).get('urls') or {}).get('manifest') or {}).get('url')
-                if isinstance(url, str) and url:
-                    manifest = url
-                    break
+            manifest = next((url for item in sorted(sets, key=lambda x: x.get('urlSetId') != default_id)
+                             if (url := ((item.get('urls') or {}).get('manifest') or {}).get('url'))), None)
             if not manifest:
                 raise RuntimeError(f'{self.source_name}: no FairPlay manifest for {station_id}')
-            cert_data = (data.get('fairPlayApplicationCertificate') or {}).get('result') or {}
-            certificate = (cert_data.get('encodedApplicationCertificate')
-                           or cert_data.get('applicationCertificate') or '')
-            sht = (data.get('sessionization') or {}).get('sessionHandoffToken') or ''
+            cert = (data.get('fairPlayApplicationCertificate') or {}).get('result') or {}
             return {
                 'manifest': manifest,
                 'license_url': self.get_fairplay_license_url(state, station_id),
-                'certificate': certificate,
+                'certificate': cert.get('encodedApplicationCertificate') or cert.get('applicationCertificate') or '',
                 'license_headers': self.fairplay_license_headers(state),
                 'playback_envelope': pe,
-                'session_handoff_token': sht,
+                'session_handoff_token': (data.get('sessionization') or {}).get('sessionHandoffToken') or '',
             }
 
         return self.fairplay_cached(f'{self.source_name}:{station_id}', mint)
@@ -754,18 +735,17 @@ class AmazonPrimeFreeScraper(BaseScraper):
         info = super().fairplay_direct(session, config, channel_id)
         body, _ = cls.prepare_fairplay_license_request(
             base64.b64decode(info['req_data']), config, session, channel_id)
-        info['req_data'] = base64.b64encode(body).decode('ascii')
+        info['req_data'] = base64.b64encode(body).decode()
         return info
 
     @classmethod
     def prepare_fairplay_license_request(cls, body: bytes, config: dict, session: dict,
                                          channel_id: str | None = None) -> tuple[bytes, dict]:
         try:
-            obj = json.loads(body.decode('utf-8'))
-            if not isinstance(obj, dict):
-                obj = {}
-        except Exception:
-            obj = {}
+            obj = json.loads(body)
+        except ValueError:
+            obj = None
+        obj = obj if isinstance(obj, dict) else {}
         if session.get('playback_envelope'):
             obj['playbackEnvelope'] = session['playback_envelope']
         if session.get('session_handoff_token'):

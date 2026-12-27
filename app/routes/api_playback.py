@@ -501,36 +501,24 @@ def _bridge_play_url(ch, settings) -> str | None:
     from urllib.parse import quote
     from .. import fc_player_bridge
     from ..drm_bridge import DRM_BRIDGE_TRUSTED_SOURCES, source_bridge_method
-    source_name = ch.source.name
-    enc = quote(ch.source_channel_id, safe='')
-    trusted = source_name in DRM_BRIDGE_TRUSTED_SOURCES
-
-    def _route(method: str) -> str | None:
-        if method == 'hdmi':
-            if trusted and fc_player_bridge.hdmi_bridge_active(settings):
-                return f'/play/fc-player/{source_name}/{enc}.m3u8'
-        elif method == 'ah4c':
-            # play_auto sends the tune on to ah4c, as it does for Channels DVR.
-            if trusted and fc_player_bridge.ah4c_bridge_active(settings):
-                return f'/play/auto/{source_name}/{enc}.m3u8'
-        elif method == 'prismcast':
-            if settings.prismcast_capture_configured():
-                return f'/play/prismcast/{ch.id}.ts'
-        elif method == 'capture':
-            from .play import _capture_can_take
-            if _capture_can_take(ch, source_name):
-                return f'/play/capture/{ch.id}.m3u8'
-        elif method == 'charon':
-            from ..generators.m3u import _prismcast_capturable
-            if settings.charon_capture_configured() and _prismcast_capturable(ch):
-                return f'/play/charon/{ch.id}.ts'
-        return None
-
+    from ..generators.m3u import _prismcast_capturable
+    from .play import _capture_can_take
+    name, enc = ch.source.name, quote(ch.source_channel_id, safe='')
+    trusted = name in DRM_BRIDGE_TRUSTED_SOURCES
+    routes = {   # method: (ready, route)
+        'hdmi': (lambda: trusted and fc_player_bridge.hdmi_bridge_active(settings),
+                 f'/play/fc-player/{name}/{enc}.m3u8'),
+        # play_auto sends the tune on to ah4c, as it does for Channels DVR.
+        'ah4c': (lambda: trusted and fc_player_bridge.ah4c_bridge_active(settings),
+                 f'/play/auto/{name}/{enc}.m3u8'),
+        'prismcast': (settings.prismcast_capture_configured, f'/play/prismcast/{ch.id}.ts'),
+        'capture': (lambda: _capture_can_take(ch, name), f'/play/capture/{ch.id}.m3u8'),
+        'charon': (lambda: settings.charon_capture_configured() and _prismcast_capturable(ch),
+                   f'/play/charon/{ch.id}.ts'),
+    }
     chosen = source_bridge_method(ch.source)
-    for method in ((chosen,) if chosen else ('hdmi', 'prismcast')):
-        if url := _route(method):
-            return url
-    return None
+    return next((routes[m][1] for m in ((chosen,) if chosen else ('hdmi', 'prismcast'))
+                 if m in routes and routes[m][0]()), None)
 
 
 def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
@@ -899,36 +887,27 @@ def _get_playback_info(ch, fast_mode=True, browser=False, fairplay=False):
         needs_detection = is_fc_player_bridge = False
 
     fairplay_info = None
-    if fairplay and ch.source and ch.source_channel_id:
-        fp_cls = registry.get(ch.source.name)
-        if fp_cls and getattr(fp_cls, 'fairplay_enabled', False) and fp_cls.fairplay_supported_for(ch):
-            from urllib.parse import quote as _quote
-            from .play import _persist_fairplay_updates
+    fp_cls = registry.get(ch.source.name) if fairplay and ch.source and ch.source_channel_id else None
+    if fp_cls and fp_cls.fairplay_enabled and fp_cls.fairplay_supported_for(ch):
+        from urllib.parse import quote as _quote
+        playback_mode = stream_type = 'hls'
+        if fairplay == 'direct' and fp_cls.fairplay_direct_supported:
+            # The service's own manifest, license and certificate URLs, for the
+            # player to use itself.
+            from .play import fairplay_session
+            fp_scraper, fp_session = fairplay_session(ch)
+            if fp_session and fp_session.get('manifest') and fp_session.get('license_url'):
+                fairplay_info = fp_cls.fairplay_direct(
+                    fp_session, {**(ch.source.config or {}), **fp_scraper.cache}, ch.source_channel_id)
+            if fairplay_info:
+                preview_url = play_url = fp_session['manifest']
+                license_url = fairplay_info.pop('license_url')
+        if not fairplay_info:
             _base = request.host_url.rstrip('/')
             _enc = _quote(ch.source_channel_id, safe='')
-            playback_mode = stream_type = 'hls'
-            if fairplay == 'direct' and fp_cls.fairplay_direct_supported:
-                # The service's own manifest, license and certificate URLs, for the player
-                # to use itself.
-                fp_scraper = fp_cls(config=ch.source.config or {})
-                fp_session = None
-                try:
-                    fp_session = fp_scraper.resolve_fairplay(ch.stream_url)
-                except Exception as exc:  # noqa: BLE001 - reported as no FairPlay stream
-                    logger.warning('[fairplay] resolve failed source=%s channel=%s: %s',
-                                   ch.source.name, ch.source_channel_id, exc)
-                finally:
-                    _persist_fairplay_updates(fp_scraper, ch, ch.source.name)
-                if fp_session and fp_session.get('manifest') and fp_session.get('license_url'):
-                    fairplay_info = fp_cls.fairplay_direct(
-                        fp_session, {**(ch.source.config or {}), **fp_scraper.cache}, ch.source_channel_id)
-                    if fairplay_info:
-                        preview_url = play_url = fp_session['manifest']
-                        license_url = fairplay_info.pop('license_url')
-            if not fairplay_info:
-                preview_url = play_url = f'/play/{ch.source.name}/{_enc}/fairplay.m3u8'
-                license_url = f'{_base}/play/{ch.source.name}/fairplay/license?channel_id={_enc}'
-                fairplay_info = fp_cls.fairplay_preview(_base, ch.source_channel_id)
+            preview_url = play_url = f'/play/{ch.source.name}/{_enc}/fairplay.m3u8'
+            license_url = f'{_base}/play/{ch.source.name}/fairplay/license?channel_id={_enc}'
+            fairplay_info = fp_cls.fairplay_preview(_base, ch.source_channel_id)
 
     return {
         'capture_only': capture_only,

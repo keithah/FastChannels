@@ -52,6 +52,7 @@ import uuid
 from types import SimpleNamespace
 
 from .base import BaseScraper, ChannelData, ProgramData
+from .hbomax import bolt_ios_client
 from ..gracenote_map import resolve_gracenote
 from ..tve.accounts import tve_account_for
 from ..tve.adobe_pass import (
@@ -145,11 +146,10 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
     # base64 in the answer's `ckc`.
     fairplay_enabled = True
     fairplay_fields = {
-        'req_data': base64.b64encode(b'{"assetId":"{SKD-HOST}","spc":"{CHA-B64}"}').decode('ascii'),
+        'req_data': '{"assetId":"{SKD-HOST}","spc":"{CHA-B64}"}',
         'license_headers': {'Content-Type': 'application/json'},
     }
-    fairplay_unwrapper = 'json,base64'
-    fairplay_unwrapper_params = {'path_data': 'ckc'}
+    fairplay_ckc = 'json:ckc'
 
     def __init__(self, config: dict | None = None):
         super().__init__(config)
@@ -246,8 +246,14 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
             if not r.ok:
                 raise TVEAuthError(f'CNN TVE: CNN refused the TV-provider token: HTTP {r.status_code} {_bolt_error(r)}')
             state = _merge_state(state, r.headers.get('x-wbd-session-state'))
-            r = self._bolt_post(bolt, '/any/playback/v1/playbackInfo', self._playback_body(bolt, cid, fairplay),
-                                state, _ios_headers(bolt['device_id']) if fairplay else None)
+            body, extra = self._playback_body(bolt, cid), None
+            if fairplay:
+                extra = bolt_ios_client(body, 'cnn', _CLIENT_VERSION, bolt['device_id'])
+                body['capabilities'] = {
+                    'manifests': {'formats': {'hls': {}}},
+                    'contentProtection': {'contentDecryptionModules': [{'drmKeySystem': 'fairplay'}]},
+                }
+            r = self._bolt_post(bolt, '/any/playback/v1/playbackInfo', body, state, extra)
             if _bolt_token_rejected(r) and not attempt:
                 continue
             break
@@ -284,8 +290,8 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
         if streams.pop(cid, None) is not None:
             self._update_cache('cnn_streams', streams)
 
-    def _playback_body(self, bolt: dict, cid: str, fairplay: bool = False) -> dict:
-        body = {
+    def _playback_body(self, bolt: dict, cid: str) -> dict:
+        return {
             'appBundle': 'cnn', 'consumptionType': 'streaming', 'editId': CHANNELS[cid]['edit_id'],
             'deviceInfo': {
                 'deviceId': bolt['device_id'], 'browser': {'name': 'Chrome', 'version': '141.0.0.0'},
@@ -303,20 +309,6 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
             'gdpr': False, 'firstPlay': False, 'userPreferences': {},
             'playbackSessionId': str(uuid.uuid4()), 'applicationSessionId': str(uuid.uuid4()),
         }
-        if fairplay:
-            # An iOS client, as hbomax: a web client is given FairPlay keys but a DASH manifest.
-            body['deviceInfo'].update({
-                'platform': 'IOS', 'deviceType': 'mobile', 'make': 'Apple', 'model': 'iPhone',
-                'browser': {'name': 'Safari', 'version': '18.0'}, 'os': {'name': 'iOS', 'version': '17'},
-                'player': {'sdk': {'name': 'Beam Player Mobile', 'version': _CLIENT_VERSION},
-                           'mediaEngine': {'name': 'GLUON_IOS', 'version': '11.1.0'},
-                           'playerView': {'height': 1080, 'width': 1920}},
-            })
-            body['capabilities'] = {
-                'manifests': {'formats': {'hls': {}}},
-                'contentProtection': {'contentDecryptionModules': [{'drmKeySystem': 'fairplay'}]},
-            }
-        return body
 
     # ── DRM license proxy wiring ─────────────────────────────────────────────
 
@@ -443,15 +435,6 @@ class CNNTVEScraper(MvpdCooldownMixin, BaseScraper):
         from ..tve.signin_notice import mark_signin_needed
         mark_signin_needed(NETWORK_KEY, message)
         return TVEAuthError(message)
-
-
-def _ios_headers(device_id: str) -> dict:
-    return {
-        'User-Agent': ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 '
-                       '(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'),
-        'x-device-info': f'cnn/{_CLIENT_VERSION} (mobile/mobile; iOS/17; {device_id})',
-        'x-disco-client': f'IOS:17:cnn:{_CLIENT_VERSION}',
-    }
 
 
 def _merge_state(state: str, update: str | None) -> str:

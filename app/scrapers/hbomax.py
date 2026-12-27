@@ -29,14 +29,14 @@ Key facts:
 """
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from .base import BaseScraper, ChannelData, ConfigField, ProgramData, EVENT_CHANNEL_TAG, infer_language
+from .base import (BaseScraper, ChannelData, ConfigField, ProgramData, EVENT_CHANNEL_TAG, IOS_SAFARI_UA,
+                   infer_language)
 from ..gracenote_map import resolve_gracenote
 from ..tve.adobe_pass import TVEAuthError, TVENotAuthorizedError
 
@@ -46,8 +46,6 @@ SCHEME = 'hbomax://edit/'                    # a sports event: <editId>
 CHANNEL_SCHEME = 'hbomax://channel/'         # a linear channel: <channelId>/<editId>
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36')
-IOS_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 '
-          '(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')
 SITE = 'https://www.hbomax.com'
 
 # Bolt hosts (web).
@@ -80,6 +78,21 @@ _SIGN_IN_MSG = ('HBO Max: not signed in yet — add your email and password and 
                 '"Sign in" for HBO Max under Settings.')
 
 
+def bolt_ios_client(body: dict, app: str, version: str, device: str) -> dict:
+    """Make a Bolt playbackInfo body an iOS client's and return the headers that go with
+    it (CNN's too): a web client is given FairPlay keys but a DASH manifest."""
+    body['deviceInfo'].update({
+        'platform': 'IOS', 'deviceType': 'mobile', 'make': 'Apple', 'model': 'iPhone',
+        'browser': {'name': 'Safari', 'version': '18.0'}, 'os': {'name': 'iOS', 'version': '17'},
+        'player': {'sdk': {'name': 'Beam Player Mobile', 'version': version},
+                   'mediaEngine': {'name': 'GLUON_IOS', 'version': '11.1.0'},
+                   'playerView': {'height': 1080, 'width': 1920}},
+    })
+    return {'User-Agent': IOS_SAFARI_UA,
+            'x-device-info': f'{app}/{version} (mobile/mobile; iOS/17; {device})',
+            'x-disco-client': f'IOS:17:{app}:{version}'}
+
+
 class HBOMaxScraper(BaseScraper):
     """HBO Max linear channels and live sports events via a direct subscription."""
 
@@ -97,11 +110,10 @@ class HBOMaxScraper(BaseScraper):
     all_channels_require_drm_bridge = True
     fairplay_enabled = True
     fairplay_fields = {
-        'req_data': base64.b64encode(b'{"assetId":"{SKD-HOST}","spc":"{CHA-B64}"}').decode('ascii'),
+        'req_data': '{"assetId":"{SKD-HOST}","spc":"{CHA-B64}"}',
         'license_headers': {'Content-Type': 'application/json'},
     }
-    fairplay_unwrapper = 'json,base64'
-    fairplay_unwrapper_params = {'path_data': 'ckc'}
+    fairplay_ckc = 'json:ckc'
     config_required = True
 
     # Email/password are typed; the cookie jar + device id are written by the
@@ -458,21 +470,8 @@ class HBOMaxScraper(BaseScraper):
             body['capabilities']['manifests']['formats'] = {'hls': {}}
             body['capabilities']['contentProtection']['contentDecryptionModules'] = [
                 {'drmKeySystem': 'fairplay'}]
-            dev = self._device_id()
-            body['deviceInfo'].update({
-                'platform': 'IOS', 'deviceType': 'mobile', 'make': 'Apple', 'model': 'iPhone',
-                'browser': {'name': 'Safari', 'version': '18.0'},
-                'os': {'name': 'iOS', 'version': '17'},
-                'player': {'sdk': {'name': 'Beam Player Mobile', 'version': CLIENT_VERSION},
-                           'mediaEngine': {'name': 'GLUON_IOS', 'version': '11.1.0'},
-                           'playerView': {'height': 1080, 'width': 1920}},
-            })
-            extra.update({
-                'User-Agent': IOS_UA,
-                'x-device-info': (f'hbomax/{CLIENT_VERSION} (mobile/mobile; iOS/17; '
-                                  f'{dev}/{PUBLIC_CLIENT_ID})'),
-                'x-disco-client': f'IOS:17:hbomax:{CLIENT_VERSION}',
-            })
+            extra.update(bolt_ios_client(body, 'hbomax', CLIENT_VERSION,
+                                         f'{self._device_id()}/{PUBLIC_CLIENT_ID}'))
         state = self._bootstrap_state()
         headers = self._headers({**extra, **({'x-wbd-session-state': state} if state else {})})
         r = self.session.post(f'{ANON}/any/playback/v1/playbackInfo', headers=headers,
@@ -532,8 +531,7 @@ class HBOMaxScraper(BaseScraper):
                 raise RuntimeError(f'HBO Max: no FairPlay stream for {edit_id}')
             return {'manifest': manifest, 'license_url': scheme['licenseUrl'],
                     'certificate_url': scheme.get('certificateUrl') or '',
-                    'license_headers': {'Content-Type': 'application/json',
-                                        'Origin': SITE, 'Referer': SITE + '/'}}
+                    'license_headers': {'Origin': SITE, 'Referer': SITE + '/'}}
 
         return self.fairplay_cached(f'hbomax:{key}', mint)
 

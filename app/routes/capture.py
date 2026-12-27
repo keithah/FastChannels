@@ -211,15 +211,25 @@ def _rewrite(playlist: str, session_id: str) -> str:
     return '\n'.join(out) + '\n'
 
 
+def _wrong_bridge(channel):
+    """A 409 when this DRM channel's source is assigned to another bridge method.
+    ah4c's busy-tuner fallover sends its tunes here, so ah4c counts while that is on."""
+    from ..drm_bridge import wrong_bridge
+    from .play import _channel_needs_bridge
+    if not _channel_needs_bridge(channel):
+        return None
+    fallover = ('ah4c',) if AppSettings.get().ah4c_capture_fallover else ()
+    return wrong_bridge(channel.source, 'capture', *fallover)
+
+
 @capture_bp.route('/play/capture/<int:channel_id>.m3u8')
 def capture_playlist(channel_id: int):
     if not capture.is_active():
         return _text('Built-in capture is not installed or is turned off.', 503)
-    from .play import _channel_needs_bridge, channel_for_keyed_id
+    from .play import channel_for_keyed_id
     channel = channel_for_keyed_id(channel_id)
-    from ..drm_bridge import source_uses_capture
-    if _channel_needs_bridge(channel) and not source_uses_capture(channel.source):
-        return _text('This channel is assigned to another bridge method in FastChannels.', 409)
+    if (blocked := _wrong_bridge(channel)):
+        return blocked
     if is_page_channel(channel):
         note_self_urls(fastchannels_urls())
         why = check_page_url(channel.stream_url)
@@ -433,11 +443,10 @@ def _tuner_being_freed() -> bool:
 def capture_ts(channel_id: int):
     if not capture.is_active():
         return _text('Built-in capture is not installed or is turned off.', 503)
-    from .play import _channel_needs_bridge, channel_for_keyed_id
+    from .play import channel_for_keyed_id
     channel = channel_for_keyed_id(channel_id)
-    from ..drm_bridge import source_uses_capture
-    if _channel_needs_bridge(channel) and not source_uses_capture(channel.source):
-        return _text('This channel is assigned to another bridge method in FastChannels.', 409)
+    if (blocked := _wrong_bridge(channel)):
+        return blocked
     if channel.source and channel.source.name in capture.INCOMPATIBLE_SOURCES:
         return _text(f'{channel.source.display_name} refuses Linux Chrome, so Built-in Capture '
                      'skips it. Use FastChannels Player for it.', 422)

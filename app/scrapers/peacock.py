@@ -228,13 +228,12 @@ class PeacockScraper(BaseScraper):
     # form-encoded and signed; answer {"ckc": <b64>}).
     fairplay_enabled = True
     fairplay_fields = {
-        'req_data': base64.b64encode(b'spc={CHA-B64U}&assetId={SKD-HOST}').decode('ascii'),
+        'req_data': 'spc={CHA-B64U}&assetId={SKD-HOST}',
         'license_headers': {'Content-Type': 'application/x-www-form-urlencoded'},
     }
     # The license request is signed over its body (x-sky-signature), so only the proxy makes it.
     fairplay_direct_supported = False
-    fairplay_unwrapper = 'json,base64'
-    fairplay_unwrapper_params = {'path_data': 'ckc'}
+    fairplay_ckc = 'json:ckc'
     fairplay_certificate_url = f'{OVP}/drm/certificate/fairplay.cer'
 
     config_schema = [

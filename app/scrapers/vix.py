@@ -84,10 +84,9 @@ class ViXScraper(BaseScraper):
     license_url = LICENSE_BASE
     all_channels_require_drm_bridge = True
     fairplay_enabled = True
-    fairplay_fields = {'req_data': base64.b64encode(b'{"spc":"{CHA-B64}","assetid":"{SKD-ID}"}').decode('ascii'),
+    fairplay_fields = {'req_data': '{"spc":"{CHA-B64}","assetid":"{SKD-ID}"}',
                        'license_headers': {'Content-Type': 'application/json'}}
-    fairplay_unwrapper = 'json,base64'
-    fairplay_unwrapper_params = {'path_data': 'ckc'}
+    fairplay_ckc = 'json:ckc'
 
     def __init__(self, config: dict | None = None):
         super().__init__(config)

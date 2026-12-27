@@ -78,7 +78,7 @@ from ..matchups import (MATCHUP_CACHE_KEY, MatchupResolver, event_label, matchup
 from ..gracenote_map import resolve_gracenote
 from ..tve.adobe_pass import TVEAuthError, TVENotAuthorizedError
 from ..sports import normalize_sport, sport_for_league
-from .base import (BaseScraper, ChannelData, ConfigField, ProgramData,
+from .base import (SAFARI_UA, BaseScraper, ChannelData, ConfigField, ProgramData,
                    StreamDeadError, EVENT_CHANNEL_TAG, infer_language)
 
 logger = logging.getLogger(__name__)
@@ -107,8 +107,6 @@ _NFL_TITLE_RE = re.compile(r'^(NFL Football|Super Bowl [LXVI]+)$')
 _LOCAL_EARLY_SECONDS = 5 * 60
 LICENSE_URL = 'https://cbsi.live.ott.irdeto.com/widevine/getlicense'
 FAIRPLAY_CERT_URL = 'https://cbsi.live.ott.irdeto.com/licenseServer/streaming/v1/cbsi/getcertificate?applicationId=cbsi'
-_SAFARI_UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 '
-              '(KHTML, like Gecko) Version/18.0 Safari/605.1.15')
 _SESSION_TOKEN_PATH = 'v3.1/androidtv/irdeto-control/session-token.json'
 # A match is AES-128 HLS or Widevine DASH, decided per match. The channel
 # listings don't say; this record does, once the match is close to opening.
@@ -551,12 +549,12 @@ class ParamountScraper(BaseScraper):
     license_url = LICENSE_URL
     fairplay_enabled = True
     fairplay_fields = {
-        'req_data': base64.b64encode(b'spc={CHA-B64U}&{CONTENT-ID}').decode('ascii'),
+        'req_data': 'spc={CHA-B64U}&{CONTENT-ID}',
         'content_id': '{SKD-PARAM:ContentId}',
         'license_headers': {'Content-Type': 'application/x-www-form-urlencoded'},
     }
     fairplay_certificate_url = FAIRPLAY_CERT_URL
-    fairplay_certificate_headers = {'User-Agent': _SAFARI_UA}
+    fairplay_certificate_headers = {'User-Agent': SAFARI_UA}
 
     @classmethod
     def fairplay_supported_for(cls, ch) -> bool:
@@ -1229,7 +1227,7 @@ class ParamountScraper(BaseScraper):
         def mint():
             r = requests.get(f'{_APPS_API}/v3.1/iphone/irdeto-control/session-token.json',
                              params=_app_params(contentId=content_id), cookies=self._cookies(),
-                             headers={'User-Agent': _SAFARI_UA}, timeout=20)
+                             headers={'User-Agent': SAFARI_UA}, timeout=20)
             r.raise_for_status()
             data = r.json() or {}
             token = (data.get('ls_session') or '').strip()
@@ -1237,19 +1235,13 @@ class ParamountScraper(BaseScraper):
             if not token or not manifest:
                 raise ParamountAuthError('Paramount+: this channel isn\'t available to this account')
             auth = f'Bearer {token}'
-            skd = self.hls_skd_uri(manifest, {'User-Agent': _SAFARI_UA})
+            skd = self.hls_skd_uri(manifest, {'User-Agent': SAFARI_UA})
             if not skd:
                 raise RuntimeError('Paramount+: FairPlay manifest has no skd:// key')
             session = {
                 'manifest': manifest,
                 'license_url': 'https://' + skd[len('skd://'):],
-                'certificate_url': FAIRPLAY_CERT_URL,
-                'certificate_headers': {'User-Agent': _SAFARI_UA},
-                'license_headers': {
-                    'Authorization': auth,
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                    'User-Agent': _SAFARI_UA,
-                },
+                'license_headers': {'Authorization': auth, 'User-Agent': SAFARI_UA},
             }
             exp = _jwt_exp(auth)
             if exp:

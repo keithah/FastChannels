@@ -49,6 +49,7 @@ DRM_BRIDGE_TRUSTED_SOURCES = frozenset({
 # its DRM channels. An explicit choice sends the source's DRM channels only to
 # that method's playlists and external-tuner API.
 BRIDGE_METHOD_KEYS = ('charon', 'external', 'prismcast', 'capture', 'hdmi', 'ah4c', 'adbtuner')
+PLAYER_METHODS = ('hdmi', 'ah4c', 'adbtuner')   # share the FastChannels Player callback route
 
 
 def source_bridge_method(source) -> str:
@@ -59,37 +60,20 @@ def source_bridge_method(source) -> str:
     return value if value in BRIDGE_METHOD_KEYS else ''
 
 
-PLAYER_METHODS = frozenset({'hdmi', 'ah4c', 'adbtuner'})
-
-
-def source_uses_player_bridge(source) -> bool:
-    """Whether the shared FastChannels Player callback route may play `source`."""
-    chosen = source_bridge_method(source)
-    return not chosen or chosen in PLAYER_METHODS
-
-
 def source_uses_bridge(source, method: str | None) -> bool:
-    """Whether DRM channels of `source` belong in `method`'s output.
-
-    Auto (no choice) belongs in every method; an explicit method only in that
-    method. method=None disables the check.
-    """
-    if method is None:
-        return True
-    chosen = source_bridge_method(source)
-    if not chosen:
-        return True
-    return chosen == method
+    """Whether DRM channels of `source` belong in `method`'s output: Auto belongs in
+    every method, an explicit choice only in its own. method=None disables the check."""
+    return method is None or source_bridge_method(source) in ('', method)
 
 
-def source_uses_capture(source) -> bool:
-    """Whether Built-in Capture's own routes may play a DRM channel of `source`:
-    it is Capture's (or Auto), or it is ah4c's and the busy-tuner fallover is on,
-    which sends such a tune here."""
-    if source_uses_bridge(source, 'capture'):
-        return True
-    return (source_bridge_method(source) == 'ah4c'
-            and bool(AppSettings.get().ah4c_capture_fallover))
+def wrong_bridge(source, *methods: str):
+    """A 409 for a play route of `methods` when `source` is assigned to another
+    bridge method, else None."""
+    if source_bridge_method(source) in ('', *methods):
+        return None
+    from flask import Response
+    return Response('This channel is assigned to another bridge method in FastChannels.\n',
+                    status=409, mimetype='text/plain')
 
 
 def method_serves_source(method: str, source_name: str | None) -> bool:
@@ -107,7 +91,7 @@ def method_serves_source(method: str, source_name: str | None) -> bool:
         return False
     if method == 'capture':
         return source_name not in capture.INCOMPATIBLE_SOURCES
-    if method in ('hdmi', 'ah4c', 'adbtuner', 'external'):
+    if method in PLAYER_METHODS or method == 'external':
         return source_name in DRM_BRIDGE_TRUSTED_SOURCES
     from .scrapers import registry
     return source_name in registry.drm_capable_source_names()
