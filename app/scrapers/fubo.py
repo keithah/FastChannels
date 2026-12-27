@@ -782,26 +782,33 @@ class FuboScraper(BaseScraper):
             provider = (drm.get('provider') or stream.get('drmProvider') or 'irdeto').lower()
             if not manifest or not token or provider != 'irdeto' or '.m3u8' not in manifest:
                 return None
+            lookup_failed = False
             try:
                 skd = self.hls_skd_uri(manifest, {'User-Agent': _DEFAULT_HEADERS['user-agent']}, timeout=15)
             except requests.RequestException:
-                skd = ''
+                skd, lookup_failed = '', True
             if skd:
                 license_url = re.sub(r'(?i)//fubotv\.live\.ott\.irdeto\.com', '//irdeto.fubo.tv',
                                      'https:' + skd[len('skd:'):])
             elif drm.get('licenseUrl'):
                 # The asset's own license URL lacks the key id, which only the playlist's
                 # key URI has: the player fills it in.
-                license_url = drm['licenseUrl'] + '&keyId={SKD-PARAM:keyId}'
+                license_url = (drm['licenseUrl'] + ('&' if '?' in drm['licenseUrl'] else '?')
+                               + 'keyId={SKD-PARAM:keyId}')
             else:
                 return None
             if 'ls_session=' not in license_url:
                 license_url += ('&' if '?' in license_url else '?') + f'ls_session={token}'
-            return {'manifest': manifest, 'license_url': license_url,
-                    'certificate_url': drm.get('certificateUrl'),
-                    'license_headers': {'Authorization': f'Bearer {token}',
-                                        'Origin': 'https://www.fubo.tv',
-                                        'Referer': 'https://www.fubo.tv/'}}
+            session = {'manifest': manifest, 'license_url': license_url,
+                       'certificate_url': drm.get('certificateUrl'),
+                       'license_headers': {'Authorization': f'Bearer {token}',
+                                           'Origin': 'https://www.fubo.tv',
+                                           'Referer': 'https://www.fubo.tv/'}}
+            if lookup_failed:
+                # A passing playlist error: the next tune looks the key id up again
+                # instead of living ten minutes with a URL the proxy cannot use.
+                session['expires_at'] = time.time() + 30
+            return session
 
         return self.fairplay_cached(f'fubo:{cid}', mint)
 

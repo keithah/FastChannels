@@ -1547,12 +1547,17 @@ class DirectvScraper(BaseScraper):
     @classmethod
     def process_fairplay_license_response(cls, response_bytes: bytes, session: dict | None = None) -> bytes:
         try:
-            key = super().process_fairplay_license_response(response_bytes, session)
+            return super().process_fairplay_license_response(response_bytes, session)
         except Exception:  # noqa: BLE001 - not the JSON a license comes in
-            key = response_bytes
-        if key is response_bytes:
-            raise RuntimeError(f'DirecTV Stream: FairPlay license refused: {response_bytes[:200]!r}')
-        return key
+            raise RuntimeError(f'DirecTV Stream: FairPlay license refused: {response_bytes[:200]!r}') from None
+
+    @classmethod
+    def fairplay_license_rejected(cls, status: int, config: dict, channel_id: str | None = None) -> dict | None:
+        # A refusal may mean the identity cookie was revoked early: the next request
+        # activates again instead of reusing it until it expires.
+        if status in (200, 401, 403) and config.get('directv_fairplay_identity'):
+            return {'directv_fairplay_identity': None}
+        return None
 
     # ── DRM / license support ────────────────────────────────────────────────
 

@@ -3671,14 +3671,24 @@ def fairplay_license(source_name: str):
     except Exception as exc:  # noqa: BLE001
         logger.warning('[fairplay-license] request failed source=%s channel=%s: %s', source_name, channel_id, exc)
         abort(502)
+    def _rejected(status):
+        try:
+            updates = scraper_cls.fairplay_license_rejected(status, cfg, channel_id)
+            if updates:
+                persist_source_cache_updates(channel.source_id, updates, wait=False)
+        except Exception as exc:  # noqa: BLE001 - clean-up never changes the answer
+            logger.warning('[fairplay-license] %s rejection clean-up failed: %s', source_name, exc)
+
     if r.status_code >= 400:
         logger.warning('[fairplay-license] %s channel=%s upstream HTTP %s (%.200s)',
                        source_name, channel_id, r.status_code, r.content or b'')
+        _rejected(r.status_code)
         abort(502)
     try:
         response_bytes = scraper_cls.process_fairplay_license_response(r.content, session)
     except Exception as exc:  # noqa: BLE001
         logger.warning('[fairplay-license] unwrap failed source=%s channel=%s: %s', source_name, channel_id, exc)
+        _rejected(200)
         abort(502)
     return Response(response_bytes, mimetype='application/octet-stream')
 

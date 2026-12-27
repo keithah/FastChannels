@@ -891,8 +891,10 @@ class BaseScraper(ABC):
 
     # ── FairPlay (HLS) DRM ──────────────────────────────────────────────
     # A scraper with FairPlay support sets fairplay_enabled = True and implements
-    # resolve_fairplay(raw_url). The proxy endpoints in routes/play.py own the
-    # certificate and license exchange, so credentials stay on the server.
+    # resolve_fairplay(raw_url). With the proxy endpoints in routes/play.py (fairplay=1)
+    # the certificate and license exchange stay on the server, and so do credentials.
+    # fairplay=direct hands a session's license_headers to the player: a scraper whose
+    # headers must not leave the server sets fairplay_direct_supported = False.
     fairplay_enabled = False
     # What a player is told about the license request, in the words of Kodi's
     # avplayer.drm: license_headers, and where the body is not the bare SPC a
@@ -979,7 +981,7 @@ class BaseScraper(ABC):
                             if ln.strip() and not ln.strip().startswith('#')), None)
                 if not nxt:
                     break
-                current = urljoin(current, nxt)
+                current = urljoin(r.url or current, nxt)   # r.url: after any redirect
         return ''
 
     def fairplay_cached(self, key: str, mint) -> dict | None:
@@ -1009,9 +1011,17 @@ class BaseScraper(ABC):
                       **(session.get('license_headers') or {})}
 
     @classmethod
+    def fairplay_license_rejected(cls, status: int, config: dict, channel_id: str | None = None) -> dict | None:
+        """Source-cache updates to save after the license server refused a proxied request
+        (status is its HTTP status, 200 when the refusal came in the body). None for none."""
+        return None
+
+    @classmethod
     def process_fairplay_license_response(cls, response_bytes: bytes, session: dict | None = None) -> bytes:
         """The CKC from the license server's answer, unwrapped as fairplay_unwrapper says.
-        Override in scrapers whose answer needs more than that."""
+        Raises when the answer does not hold one (an error sent with HTTP 200), so the
+        proxy reports it instead of handing it to the player as a key. Override in
+        scrapers whose answer needs more than that."""
         data = response_bytes
         for step in (cls.fairplay_unwrapper or '').split(','):
             step = step.strip().lower()
@@ -1026,12 +1036,12 @@ class BaseScraper(ABC):
                     elif part:
                         obj = obj.get(part) if isinstance(obj, dict) else None
                 if obj is None:
-                    return response_bytes
+                    raise ValueError(f'no {path!r} in the license answer: {response_bytes[:200]!r}')
                 data = obj.encode('utf-8') if isinstance(obj, str) else bytes(obj)
             elif step == 'base64':
                 raw = data.strip()
                 if not raw:
-                    return response_bytes
+                    raise ValueError('empty license answer')
                 raw += b'=' * (-len(raw) % 4)
                 data = base64.b64decode(raw)
         return data
