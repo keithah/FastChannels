@@ -82,6 +82,16 @@ def source_uses_bridge(source, method: str | None) -> bool:
     return chosen == method
 
 
+def source_uses_capture(source) -> bool:
+    """Whether Built-in Capture's own routes may play a DRM channel of `source`:
+    it is Capture's (or Auto), or it is ah4c's and the busy-tuner fallover is on,
+    which sends such a tune here."""
+    if source_uses_bridge(source, 'capture'):
+        return True
+    return (source_bridge_method(source) == 'ah4c'
+            and bool(AppSettings.get().ah4c_capture_fallover))
+
+
 def method_serves_source(method: str, source_name: str | None) -> bool:
     """Whether `method` can serve DRM channels from `source_name` at all.
 

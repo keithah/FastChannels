@@ -54,7 +54,9 @@ shows which sources each method covers on your server.
   a deliberate fallback (next point).
 - **Fallback, if you want it.** ah4c can hand a tune to Built-in Capture when
   all of its devices are busy (**Use Built-in Capture when all tuners are
-  busy** on the ah4c panel, with the whole-feed source). For other pairs, add
+  busy** on the ah4c panel, with the whole-feed source). This also covers a
+  source you assigned to ah4c; one assigned to any other method is left
+  alone. For other pairs, add
   both from the *same feed* and order the sources in Channels DVR so the
   preferred one comes first.
 - **Bridge mode on, then audit.** A method does nothing until **Bridge mode**

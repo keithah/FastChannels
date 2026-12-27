@@ -4322,17 +4322,19 @@ def _drm_event_handoff(channel):
 
     settings = AppSettings.get()
     source_name = channel.source.name
-    capturable = (settings.bridge_enabled and capture.is_active()
-                  and source_uses_bridge(channel.source, 'capture')
-                  and source_name not in capture.INCOMPATIBLE_SOURCES
-                  and channel.id not in capture.restricted_channel_ids())
+    capture_ready = (settings.bridge_enabled and capture.is_active()
+                     and source_name not in capture.INCOMPATIBLE_SOURCES
+                     and channel.id not in capture.restricted_channel_ids())
+    capturable = capture_ready and source_uses_bridge(channel.source, 'capture')
     capture_url = f'/play/capture/{channel.id}.m3u8'
 
     def _player_target(method: str):
         if method == 'ah4c' and fc_player_bridge.ah4c_bridge_active(settings):
             ah4c_url = (settings.effective_fc_player_bridge_ah4c_url() or '').strip().rstrip('/')
             target = _ah4c_play_url(channel, ah4c_url)
-            if settings.ah4c_capture_fallover and capturable:
+            # capture_ready, not capturable: the fallover is ah4c's own, so a
+            # source assigned to ah4c keeps it.
+            if settings.ah4c_capture_fallover and capture_ready:
                 from ..ah4c_routing import claim_tuner
                 if not claim_tuner(ah4c_url, f'{source_name}:{channel.source_channel_id}'):
                     target = capture_url
@@ -4410,12 +4412,11 @@ def _drm_event_handoff(channel):
 
 
 def _capture_can_take(channel, source_name: str) -> bool:
-    """Whether Built-in Capture is on and able to play this bridge channel."""
+    """Whether Built-in Capture is on and able to play this bridge channel. Which
+    bridge method the source is assigned to is the caller's question."""
     from .. import capture
-    from ..drm_bridge import source_uses_bridge
     from ..generators.m3u import _prismcast_capturable
     return (capture.is_active()
-            and source_uses_bridge(channel.source, 'capture')
             and source_name not in capture.INCOMPATIBLE_SOURCES
             and channel.id not in capture.restricted_channel_ids()
             and _prismcast_capturable(channel))
