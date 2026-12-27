@@ -220,12 +220,8 @@ class FuboScraper(BaseScraper):
     license_url = 'https://irdeto.fubo.tv/licenseServer/widevine/v1/FuboTV/license'
     # The Irdeto FairPlay exchange is the raw SPC in, the raw CKC out.
     fairplay_enabled = True
+    fairplay_protected_only = True
     fairplay_certificate_url = _FAIRPLAY_CERT_URL
-
-    @classmethod
-    def fairplay_supported_for(cls, ch) -> bool:
-        # Most Fubo channels are clear HLS; the audit/DRM probe flags the DRM ones.
-        return bool(getattr(ch, 'requires_drm_bridge', False))
 
     # Neither scrape-time response (lineup nor PAPI guide) says which channels are
     # DRM (checked field-by-field against 109 DRM / 50 clear, 2026-09-29), so new
@@ -802,8 +798,7 @@ class FuboScraper(BaseScraper):
             session = {'manifest': manifest, 'license_url': license_url,
                        'certificate_url': drm.get('certificateUrl'),
                        'license_headers': {'Authorization': f'Bearer {token}',
-                                           'Origin': 'https://www.fubo.tv',
-                                           'Referer': 'https://www.fubo.tv/'}}
+                                           'Origin': 'https://www.fubo.tv', 'Referer': 'https://www.fubo.tv/'}}
             if lookup_failed:
                 # A passing playlist error: the next tune looks the key id up again
                 # instead of living ten minutes with a URL the proxy cannot use.

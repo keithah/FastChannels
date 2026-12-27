@@ -203,6 +203,9 @@ class RokuScraper(BaseScraper):
     # captured in resolve_dash() and returned by get_license_url() keyed by station.
     license_url           = _WV_LICENSE_BASE
     fairplay_enabled      = True
+    # A new channel is not probed at scrape time (Roku is 403-sensitive, see
+    # probe_new_channels_for_drm on Fubo), so it has no FairPlay until its first audit.
+    fairplay_protected_only = True
     fairplay_certificate_url = _FAIRPLAY_CERT_URL
     # Legacy description cache remains lazy so old cached data is not loaded on
     # play/resolve paths. The dated EPG response supplies descriptions directly.
@@ -1996,13 +1999,6 @@ class RokuScraper(BaseScraper):
         logger.info("[roku] resolve_dash %s via playback_api (license=%s)",
                     station_id, "yes" if license_url else "no")
         return {"mpd_url": mpd_url, "license_url": license_url}
-
-    @classmethod
-    def fairplay_supported_for(cls, ch) -> bool:
-        # Most Roku channels are clear HLS; the stream audit flags the protected ones.
-        # A new channel is not probed at scrape time (Roku is 403-sensitive, see
-        # probe_new_channels_for_drm on Fubo), so it has no FairPlay until its first audit.
-        return bool(getattr(ch, "requires_drm_bridge", False))
 
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         """The FairPlay HLS variant of a protected channel: Roku's playback call with
