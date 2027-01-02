@@ -100,6 +100,31 @@ _SCHEDULE_URL = "https://api.cld.dtvce.com/discovery/edge/schedule/v1/service/sc
 _CHANNEL_AUTH_URL = "https://api.cld.dtvce.com/right/authorization/channel/v1"
 _ACTIVATE_URL = "https://api.cld.dtvce.com/rights/management/mdrm/vgemultidrm/v1/widevine/activate"
 _LICENSE_URL = "https://api.cld.dtvce.com/rights/management/mdrm/vgemultidrm/v1/widevine/license"
+_FAIRPLAY_ACTIVATE_URL = "https://api.cld.dtvce.com/rights/management/mdrm/vgemultidrm/v1/fairplay/activate"
+_FAIRPLAY_LICENSE_URL = "https://api.cld.dtvce.com/rights/management/mdrm/vgemultidrm/v1/fairplay/license"
+# stream.directv.com/att.tv/fp/fairplay.cer, the FairPlay application certificate the web
+# player loads. Kept here because that host refuses anything but a browser.
+_FAIRPLAY_CERT = (
+    'MIIE7zCCA9egAwIBAgIIRafjrLqJhxswDQYJKoZIhvcNAQEFBQAwfzELMAkGA1UEBhMCVVMxEzARBgNVBAoMCkFwcGxlIEluYy4x'
+    'JjAkBgNVBAsMHUFwcGxlIENlcnRpZmljYXRpb24gQXV0aG9yaXR5MTMwMQYDVQQDDCpBcHBsZSBLZXkgU2VydmljZXMgQ2VydGlm'
+    'aWNhdGlvbiBBdXRob3JpdHkwHhcNMTYwNDA0MTgxOTA3WhcNMTgwNDA1MTgxOTA3WjByMQswCQYDVQQGEwJVUzEcMBoGA1UECgwT'
+    'QVQmVCBTZXJ2aWNlcywgSW5jLjETMBEGA1UECwwKN1FQODNISjMzVTEwMC4GA1UEAwwnRmFpclBsYXkgU3RyZWFtaW5nOiBBVCZU'
+    'IFNlcnZpY2VzLCBJbmMuMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDS9w9/YvLa6zDN3Xcy+Wc0ep17GxREcmYArgKD8LSd'
+    'RAM0k1oTbNWqJHQCFpFCVtDbk4AZEaF3TGdtkTymUzeRdJkDkycWc4LYOwo+G7U47tgJsUOMkXcUgVw6HelvNThdjo7HQ4cbQxi+'
+    'zohOvYU6DdW2GicWK4NmK+fNQXSzhwIDAQABo4IB/jCCAfowHQYDVR0OBBYEFCY3C92AwI1qPqIehbLjY/FT1SuOMAwGA1UdEwEB'
+    '/wQCMAAwHwYDVR0jBBgwFoAUY+RHVMuFcVlGLIOszEQxZGcDLL4wgeIGA1UdIASB2jCB1zCB1AYJKoZIhvdjZAUBMIHGMIHDBggr'
+    'BgEFBQcCAjCBtgyBs1JlbGlhbmNlIG9uIHRoaXMgY2VydGlmaWNhdGUgYnkgYW55IHBhcnR5IGFzc3VtZXMgYWNjZXB0YW5jZSBv'
+    'ZiB0aGUgdGhlbiBhcHBsaWNhYmxlIHN0YW5kYXJkIHRlcm1zIGFuZCBjb25kaXRpb25zIG9mIHVzZSwgY2VydGlmaWNhdGUgcG9s'
+    'aWN5IGFuZCBjZXJ0aWZpY2F0aW9uIHByYWN0aWNlIHN0YXRlbWVudHMuMDUGA1UdHwQuMCwwKqAooCaGJGh0dHA6Ly9jcmwuYXBw'
+    'bGUuY29tL2tleXNlcnZpY2VzLmNybDAOBgNVHQ8BAf8EBAMCBSAwPQYLKoZIhvdjZAYNAQMBAf8EKwFxajV6cXVrcnB3OWRiYXh4'
+    'aG1td2o3eXFzNXpidWFtb2tyaXBhdHByd24wPwYLKoZIhvdjZAYNAQQBAf8ELQF4dHVxazNhcWtsdGRxd3FxbmtlZGprNjBrdnB0'
+    'bDQ3cHVrNm1kdmpjZ2dncjANBgkqhkiG9w0BAQUFAAOCAQEAHzTq+jxqZjmk3UzYFN+99v4ZIFyIay1oCmWQlhbN+HWA13Tzf+dv'
+    'F3YbIcwhli4klDPpqOqUxAuA1YUlSR+Wl8D5MURLZt3oRGGmkkQDvqE+aSvB2U8m4PFxB2TKoBExFrwTt3nkoIRGlTNMgZTFMcw1'
+    'pRNZkyHkkX/cgPhz4G95oar13GlaHT84KrqgePDNhWogDduZ78rIZ/LaBzIgYJwSSIhPcuTUTfABkenhNJQcp1CPovspcn/KGMeq'
+    'LTtoXNQ8+c/ZOdyKRU/ZOqqlZLRjP2Z7PBwy0GvnA9CVSdxEhqybfpt8vi5+4QiFWfduHnzEucDHMXwow5AT85Rqog=='
+)
+# How long a FairPlay identity cookie is reused when its expiry can't be read.
+_FAIRPLAY_IDENTITY_TTL = 6 * 3600
 _IDENTITY_AUTH_URL = "https://identity.directv.com/am/IdPwdAuth"
 _IDENTITY_AUTHORIZE_URL = "https://identity.directv.com/authorize"
 _AUTHN_TOKEN_URL = "https://api.cld.dtvce.com/authn-tokengo/v3/tokens"
@@ -841,6 +866,8 @@ class DirectvScraper(BaseScraper):
     # IPTV outputs and route them through the PrismCast bridge immediately after
     # scraping instead of waiting for Stream Audit to discover that fact.
     all_channels_require_drm_bridge = True
+    playback_drm = ('widevine', 'fairplay')
+    fairplay_ckc = 'json:licenseData/0'
     stream_audit_enabled  = True
     # Email + password, or a code sign-in session (which stores neither).
     audit_requires_config = [('username', 'refresh_token'), ('password', 'refresh_token')]
@@ -1413,6 +1440,80 @@ class DirectvScraper(BaseScraper):
         playback[ccid] = result
         self._update_cache('directv_playback', playback)
         return result['fallback_url']
+
+    # The same HLS stream carries both Widevine and FairPlay key tags.
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        if not (raw_url or '').startswith('directv://'):
+            return None
+        manifest = self.resolve(raw_url)
+        ccid = raw_url[len('directv://'):].partition('/')[0]
+        playback = self.cache['directv_playback'][ccid]
+        return {
+            'manifest': manifest,
+            'license_url': _FAIRPLAY_LICENSE_URL,
+            'certificate': _FAIRPLAY_CERT,
+            'content_id': playback.get('license_content_id') or ccid,
+            'play_token': playback['play_token'],
+        }
+
+    def _fairplay_scope(self) -> str:
+        tokens = [self.config.get(key) for key in ('bearer_token', 'activation_token')]
+        return hashlib.sha256(json.dumps(tokens).encode()).hexdigest()
+
+    def _fairplay_identity(self) -> str:
+        cached = self.cache.get('directv_fairplay_identity') or {}
+        if cached.get('scope') == self._fairplay_scope() and cached.get('expires_at', 0) > time.time():
+            return cached.get('cookie') or ''
+        return ''
+
+    def _fairplay_activate(self, spc: bytes) -> str:
+        body, headers = self.prepare_activation_request(spc, self.config)
+        response = requests.post(_FAIRPLAY_ACTIVATE_URL, timeout=20, allow_redirects=False,
+                                 headers={**headers, 'Accept': 'application/json'}, data=body)
+        response.raise_for_status()
+        data = response.json()
+        cookie = data.get('identityCookie')
+        if not cookie:
+            raise ValueError('DirecTV Stream FairPlay activation refused')
+        expires_at = time.time() + _FAIRPLAY_IDENTITY_TTL
+        try:
+            stamp = float(data.get('idCookieExpiration') or 0)
+            if stamp > 0:
+                expires_at = (stamp / 1000 if stamp > 1e11 else stamp) - 300
+        except (TypeError, ValueError):
+            pass
+        self._update_cache('directv_fairplay_identity', {
+            'cookie': cookie, 'expires_at': expires_at, 'scope': self._fairplay_scope(),
+        })
+        return cookie
+
+    def prepare_fairplay_license_request(self, spc: bytes, key_uri: str, session: dict) -> tuple[bytes, dict]:
+        identity = self._fairplay_identity() or self._fairplay_activate(spc)
+        body = {
+            'contentID': session['content_id'],
+            'contentType': '2',
+            'identityCookie': identity,
+            'authorizationToken': session['play_token'],
+            'licenseChallenge': base64.b64encode(spc).decode('ascii'),
+            'keyReference': key_uri.removeprefix('skd://'),
+        }
+        return json.dumps(body).encode(), {
+            **self.license_request_headers(self.config),
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'Authorization': f'Bearer {self.config["bearer_token"]}',
+        }
+
+    def fairplay_license(self, spc: bytes, key_uri: str, session: dict) -> bytes:
+        reused = self._fairplay_identity()
+        try:
+            return super().fairplay_license(spc, key_uri, session)
+        except (requests.HTTPError, ValueError, KeyError, IndexError):
+            # A different device can invalidate an otherwise current identity.
+            if not reused:
+                raise
+            self._update_cache('directv_fairplay_identity', {})
+            return super().fairplay_license(spc, key_uri, session)
 
     # ── DRM / license support ────────────────────────────────────────────────
 
