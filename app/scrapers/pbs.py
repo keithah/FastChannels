@@ -15,6 +15,7 @@ PBS_SCHEME = "pbs://"
 LOCALIZE_ZIP_URL = "https://localization.services.pbs.org/localize/zipcode/{zip}/"
 STATION_URL = "https://www.pbs.org/api/station/{station_id}/stations-list/"
 SCHEDULE_URL = "https://player.pbs.org/api/livestream-schedule/{station_id}/"
+FAIRPLAY_CERT_URL = "https://static.drm.pbs.org/fairplay-cert"
 
 # resolve() (and the /play/pbs/.../dash.mpd proxy that calls it) is polled every
 # ~90s for the lifetime of a live DASH playback session — an unattended overnight
@@ -129,6 +130,18 @@ class PBSScraper(BaseScraper):
     # (see get_license_url) — this class-level value is just the truthy marker
     # / Kodi-prop base.
     license_url = "https://proxy.drm.pbs.org/license/widevine/"
+    # A DRM feed also has a FairPlay HLS stream (drm_hls_url, fairplay_license).
+    playback_drm = ("widevine", "fairplay")
+    widevine_stream_type = "dash"
+    fairplay_certificate_url = FAIRPLAY_CERT_URL
+
+    @classmethod
+    def playback_drm_for(cls, channel) -> tuple[str, ...]:
+        # Clear feeds are plain HLS; only a feed scraped as DRM is 'dash'.
+        return cls.playback_drm if channel.stream_type == "dash" else ()
+
+    def resolve_widevine(self, channel) -> str:
+        return self.resolve_dash(channel.stream_url)
 
     config_schema = [
         ConfigField(
@@ -448,17 +461,21 @@ class PBSScraper(BaseScraper):
         logger.info("[%s] %d EPG entries", self.source_name, len(programs))
         return programs
 
-    def _feed_urls(self, station_id: str, profile: str, feed_cid: str) -> tuple[str, str]:
-        """(non_drm_url, drm_dash_url) of one station feed, either possibly ''."""
+    def _feed(self, station_id: str, profile: str, feed_cid: str) -> dict:
         station = self._station(station_id)
         attrs = station.get("attributes") or {}
         for feed in attrs.get("livestream_feeds") or []:
             candidate_profile = (feed.get("profile") or "").strip()
             candidate_cid = (feed.get("associated_tvss_feed") or feed.get("cid") or candidate_profile).strip()
             if candidate_profile == profile and candidate_cid == feed_cid:
-                return ((feed.get("non_drm_url") or "").strip(),
-                        (feed.get("drm_dash_url") or "").strip())
+                return feed
         raise StreamDeadError(f"PBS feed {profile} not found for {station_id}")
+
+    def _feed_urls(self, station_id: str, profile: str, feed_cid: str) -> tuple[str, str]:
+        """(non_drm_url, drm_dash_url) of one station feed, either possibly ''."""
+        feed = self._feed(station_id, profile, feed_cid)
+        return ((feed.get("non_drm_url") or "").strip(),
+                (feed.get("drm_dash_url") or "").strip())
 
     def resolve(self, raw_url: str) -> str:
         parsed = self._parse_opaque(raw_url)
@@ -486,6 +503,27 @@ class PBSScraper(BaseScraper):
 
     def audit_resolve(self, raw_url: str) -> str:
         return self.resolve(raw_url)
+
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        """The feed's FairPlay HLS stream, as PBS's own player uses it in Safari:
+        the certificate is a plain GET, and the license proxy takes the raw SPC
+        and returns the CKC. No sign-in; the station cache covers the lookup."""
+        parsed = self._parse_opaque(raw_url or "")
+        if not parsed:
+            return None
+        feed = self._feed(*parsed)
+        manifest = (feed.get("drm_hls_url") or "").strip()
+        license_url = (feed.get("fairplay_license") or "").strip()
+        if not manifest or not license_url:
+            return None
+        return {
+            "manifest": manifest,
+            "license_url": license_url,
+            "certificate_url": (feed.get("fairplay_certificate") or "").strip(),
+            "license_headers": self.license_request_headers(self.config),
+        }
 
     # ── DRM (Widevine) bridge support ───────────────────────────────────────
     #
