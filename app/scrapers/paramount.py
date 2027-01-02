@@ -64,11 +64,13 @@ manifest may turn out to be HLS, which is logged and skipped.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
 import time
 from datetime import datetime, time as dt_time, timedelta, timezone
+from urllib.parse import parse_qs, quote, urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -78,7 +80,7 @@ from ..matchups import (MATCHUP_CACHE_KEY, MatchupResolver, event_label, matchup
 from ..gracenote_map import resolve_gracenote
 from ..tve.adobe_pass import TVEAuthError, TVENotAuthorizedError
 from ..sports import normalize_sport, sport_for_league
-from .base import (BaseScraper, ChannelData, ConfigField, ProgramData,
+from .base import (SAFARI_UA, BaseScraper, ChannelData, ConfigField, ProgramData,
                    StreamDeadError, EVENT_CHANNEL_TAG, infer_language)
 
 logger = logging.getLogger(__name__)
@@ -106,6 +108,7 @@ LOCAL_HOSTS = ('cbsplaylistserver.aws.syncbak.com',)
 _NFL_TITLE_RE = re.compile(r'^(NFL Football|Super Bowl [LXVI]+)$')
 _LOCAL_EARLY_SECONDS = 5 * 60
 LICENSE_URL = 'https://cbsi.live.ott.irdeto.com/widevine/getlicense'
+FAIRPLAY_CERT_URL = 'https://cbsi.live.ott.irdeto.com/licenseServer/streaming/v1/cbsi/getcertificate?applicationId=cbsi'
 _SESSION_TOKEN_PATH = 'v3.1/androidtv/irdeto-control/session-token.json'
 # A match is AES-128 HLS or Widevine DASH, decided per match. The channel
 # listings don't say; this record does, once the match is close to opening.
@@ -546,6 +549,17 @@ class ParamountScraper(BaseScraper):
     # Marks the source DRM-capable: its DASH channels (Paramount+ Channels) are
     # bridge-only. The real per-channel URL comes from get_license_url.
     license_url = LICENSE_URL
+    playback_drm = ('widevine', 'fairplay')
+    widevine_stream_type = 'dash'
+    fairplay_certificate_url = FAIRPLAY_CERT_URL
+    fairplay_certificate_headers = {'User-Agent': SAFARI_UA}
+
+    fairplay_content_id = 'query:ContentId'
+
+    @classmethod
+    def playback_drm_for(cls, channel) -> tuple[str, ...]:
+        # Sports events can be AES or Widevine. Their listings don't say which.
+        return cls.playback_drm if (channel.source_channel_id or '').startswith(CHANNEL_PREFIX) else ()
 
     config_required = True
     # Set by the activation-code sign-in, never typed; hidden from the card.
@@ -1199,10 +1213,51 @@ class ParamountScraper(BaseScraper):
     def get_kodi_props_for_channel(cls, base_url: str, source_channel_id: str) -> dict[str, str]:
         if not (source_channel_id or '').startswith(CHANNEL_PREFIX):
             return {}
-        from urllib.parse import quote
         return {'inputstream.adaptive.license_type': 'com.widevine.alpha',
                 'inputstream.adaptive.license_key': (
                     f'{base_url}/play/paramount/license?channel_id={quote(source_channel_id, safe="")}||R{{SSM}}|')}
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        if not (raw_url or '').startswith(CHANNEL_SCHEME):
+            return None
+        content_id, _ = parse_channel_url(raw_url)
+        self._require_signed_in()
+
+        def mint():
+            r = requests.get(f'{_APPS_API}/v3.1/iphone/irdeto-control/session-token.json',
+                             params=_app_params(contentId=content_id), cookies=self._cookies(),
+                             headers={'User-Agent': SAFARI_UA}, timeout=20)
+            r.raise_for_status()
+            data = r.json() or {}
+            token = (data.get('ls_session') or '').strip()
+            manifest = data.get('streamingUrl') or ''
+            if not token or not manifest:
+                raise ParamountAuthError('Paramount+: this channel isn\'t available to this account')
+            auth = f'Bearer {token}'
+            skd = self.hls_skd_uri(manifest, {'User-Agent': SAFARI_UA})
+            if not skd:
+                raise RuntimeError('Paramount+: FairPlay manifest has no skd:// key')
+            target = urlsplit(skd)
+            if target.scheme != 'skd' or target.netloc.lower() != urlsplit(LICENSE_URL).netloc:
+                raise ValueError('Paramount+: unexpected FairPlay license host')
+            session = {
+                'manifest': manifest,
+                'license_url': target._replace(scheme='https').geturl(),
+                'license_headers': {'Authorization': auth, 'User-Agent': SAFARI_UA},
+            }
+            exp = _jwt_exp(auth)
+            if exp:
+                session['expires_at'] = min(time.time() + 600, exp - 60)
+            return session
+
+        scope = hashlib.sha256(self._cookies()['CBS_COM'].encode()).hexdigest()
+        return self.fairplay_cached(raw_url, mint, scope=scope)
+
+    def prepare_fairplay_license_request(self, spc: bytes, key_uri: str, session: dict) -> tuple[bytes, dict]:
+        content_id = parse_qs(urlsplit(key_uri).query)['ContentId'][0]
+        encoded = quote(base64.b64encode(spc), safe='')
+        body = f'spc={encoded}&{quote(content_id, safe="")}'.encode()
+        return body, {**session['license_headers'], 'Content-Type': 'application/x-www-form-urlencoded'}
 
     def resolve(self, raw_url: str) -> str:
         """An AES match's DAI master playlist. Its key lines need the proxy

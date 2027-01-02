@@ -29,11 +29,14 @@ Key facts:
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from .base import IOS_SAFARI_UA, BaseScraper, ChannelData, ConfigField, ProgramData, EVENT_CHANNEL_TAG, infer_language
 from ..gracenote_map import resolve_gracenote
@@ -107,6 +110,9 @@ class HBOMaxScraper(BaseScraper):
     stream_audit_enabled = True
     license_url = LICENSE_BASE
     all_channels_require_drm_bridge = True
+    playback_drm = ('widevine', 'fairplay')
+    widevine_stream_type = 'dash'
+    fairplay_ckc = 'json:ckc'
     config_required = True
 
     # Email/password are typed; the cookie jar + device id are written by the
@@ -456,16 +462,19 @@ class HBOMaxScraper(BaseScraper):
         # An upcoming event has no stream yet; its place in the schedule is the check.
         return raw_url
 
-    def resolve(self, raw_url: str) -> str:
-        key, edit_id = _parse_stream_url(raw_url)
-        if not self._signed_in():
-            raise self._sign_in_needed()
+    def _playback(self, edit_id: str, fairplay: bool = False) -> dict:
+        body = self._playback_body(edit_id)
+        extra = {'Content-Type': 'application/json'}
+        if fairplay:
+            body['capabilities']['manifests']['formats'] = {'hls': {}}
+            body['capabilities']['contentProtection']['contentDecryptionModules'] = [
+                {'drmKeySystem': 'fairplay'}]
+            extra.update(bolt_ios_client(body, 'hbomax', CLIENT_VERSION,
+                                         f'{self._device_id()}/{PUBLIC_CLIENT_ID}'))
         state = self._bootstrap_state()
-        r = self.session.post(
-            f'{ANON}/any/playback/v1/playbackInfo',
-            headers=self._headers({'Content-Type': 'application/json',
-                                   **({'x-wbd-session-state': state} if state else {})}),
-            json=self._playback_body(edit_id), timeout=25)
+        headers = self._headers({**extra, **({'x-wbd-session-state': state} if state else {})})
+        r = self.session.post(f'{ANON}/any/playback/v1/playbackInfo', headers=headers,
+                              json=body, timeout=25)
         if not r.ok:
             # Keep the raw refusal in the log: provider-billed (Philo etc.) plans
             # may return codes we don't classify yet.
@@ -491,9 +500,16 @@ class HBOMaxScraper(BaseScraper):
                     f'HBO Max: your plan does not include this channel: HTTP {r.status_code} {_err(r)}')
             raise RuntimeError(f'HBO Max: playback refused: HTTP {r.status_code} {_err(r)}')
         body = _json(r)
-        url = (body.get('manifest') or {}).get('url')
-        if not r.ok or not url:
+        if not r.ok or not (body.get('manifest') or {}).get('url'):
             raise RuntimeError(f'HBO Max: no stream for {edit_id}: HTTP {r.status_code} {_err(r)}')
+        return body
+
+    def resolve(self, raw_url: str) -> str:
+        key, edit_id = _parse_stream_url(raw_url)
+        if not self._signed_in():
+            raise self._sign_in_needed()
+        body = self._playback(edit_id)
+        url = (body.get('manifest') or {}).get('url')
         license_url = ((((body.get('drm') or {}).get('schemes') or {}).get('widevine')) or {}).get('licenseUrl')
         # Merged on write (config_store), so two channels tuned at once both keep
         # their license URL.
@@ -502,6 +518,30 @@ class HBOMaxScraper(BaseScraper):
         self._update_cache('hbomax_streams', streams)
         logger.info('[hbomax] stream session for %s (%s)', edit_id, url.split('/')[2])
         return url
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        _, edit_id = _parse_stream_url(raw_url)
+        if not self._signed_in():
+            raise self._sign_in_needed()
+
+        def mint():
+            body = self._playback(edit_id, fairplay=True)
+            scheme = (((body.get('drm') or {}).get('schemes') or {}).get('fairplay')) or {}
+            manifest = (body.get('manifest') or {}).get('url')
+            if not manifest or not scheme.get('licenseUrl'):
+                raise RuntimeError(f'HBO Max: no FairPlay stream for {edit_id}')
+            return {'manifest': manifest, 'license_url': scheme['licenseUrl'],
+                    'certificate_url': scheme.get('certificateUrl') or '',
+                    'license_headers': {'Origin': SITE, 'Referer': SITE + '/'}}
+
+        scope = hashlib.sha256(self._cookie_header().encode()).hexdigest()
+        return self.fairplay_cached(raw_url, mint, scope=scope)
+
+    def prepare_fairplay_license_request(self, spc: bytes, key_uri: str, session: dict) -> tuple[bytes, dict]:
+        asset = urlsplit(key_uri).netloc
+        encoded = base64.b64encode(spc).decode('ascii')
+        body = json.dumps({'assetId': asset, 'spc': encoded}, separators=(',', ':')).encode()
+        return body, {**session['license_headers'], 'Content-Type': 'application/json'}
 
     def _playback_body(self, edit_id: str) -> dict:
         return {
