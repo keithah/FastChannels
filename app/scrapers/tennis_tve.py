@@ -32,7 +32,7 @@ Key facts established by probing:
 - tennischannel.com was rebuilt in 2026 and no longer uses the API above,
   which still answers. New TV-provider sign-ins go through the new site; ones
   made before that (tennis_mvpd_auth has a 'device_identifier', no
-  'site_device') keep using the API above until they're redone. The free
+  'site_device') require a fresh provider link for playback. The free
   channels play from the new site first and fall back to the API; the guide
   does the reverse, since the new site's covers only about a day.
 
@@ -299,6 +299,8 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
         data = _json(r).get('data') or {}
         stream = data.get('stream')
         drm_token = data.get('drmToken') or (data.get('multiDrm') or {}).get('token')
+        if 'free=1' not in query and r.status_code == 400 and 'stream not available' in _reason(r).lower():
+            raise self._legacy_sign_in_needed()
         if not r.ok or not stream:
             raise RuntimeError(f'Tennis Channel: stream access refused: HTTP {r.status_code} {_reason(r)}')
         m = re.search(r'hdnea=exp=(\d+)', stream)
@@ -306,6 +308,10 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
                         'exp': int(m.group(1)) if m else time.time() + 60}
         self._update_cache('tennis_streams', streams)
         return stream
+
+    def _legacy_sign_in_needed(self) -> TVEAuthError:
+        return self._sign_in_needed(
+            'Tennis Channel: sign in again under Settings → TV Everywhere to link your TV provider to the new site.')
 
     # ── Tennis Channel subscription (tennis_site.py) ───────────────────────
 

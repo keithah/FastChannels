@@ -176,8 +176,12 @@ def tve_network_status(account) -> list[dict]:
         'needs_signin': _needs_signin('disney', disney_last_signed_in_at, _errors('disney_tve')),
     })
 
-    tennis_last_signed_in_at = (_cfg('tennis_tve').get('tennis_mvpd_auth') or {}).get('captured_at')
+    tennis_auth = _cfg('tennis_tve').get('tennis_mvpd_auth') or {}
+    tennis_needs_link = bool(tennis_auth and not (tennis_auth.get('site_device') and tennis_auth.get('mso_id')))
+    tennis_last_signed_in_at = None if tennis_needs_link else tennis_auth.get('captured_at')
     tennis_error_message, tennis_error_at = _last_error('tennis', tennis_last_signed_in_at, _errors('tennis_tve'))
+    if tennis_needs_link and not tennis_error_message:
+        tennis_error_message = 'Link your TV provider again to use the new Tennis Channel site.'
     # A direct subscriber signs in from the source settings alone, like beIN.
     from ..models import Source
     _tennis_source = Source.query.filter_by(name='tennis_tve').first()
@@ -192,7 +196,8 @@ def tve_network_status(account) -> list[dict]:
             'requestor_id': None,
             'last_error_message': tennis_error_message,
             'last_error_at': tennis_error_at,
-            'needs_signin': _needs_signin('tennis', tennis_last_signed_in_at, _errors('tennis_tve')),
+            'needs_signin': tennis_needs_link or _needs_signin(
+                'tennis', tennis_last_signed_in_at, _errors('tennis_tve')),
         })
 
     newsmax_last_signed_in_at = (_cfg('newsmax_tve').get('newsmax_mvpd_auth') or {}).get('captured_at')
