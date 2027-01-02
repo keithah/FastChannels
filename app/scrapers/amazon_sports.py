@@ -1132,13 +1132,15 @@ class AmazonSportsScraper(AmazonPrimeFreeScraper, BaseScraper):
         return entry.get('pe')
 
     @classmethod
-    def _get_live_playback_resources(cls, config: dict, title_id: str, pe: str | None = None) -> dict | None:
+    def _get_live_playback_resources(cls, config: dict, title_id: str, pe: str | None = None,
+                                     fairplay: bool = False) -> dict | None:
         playback_id = cls._event(config, title_id).get('playback_id')
         if not playback_id:
             return None
         # Envelopes are keyed by channel; the parent would look one up by playback id.
         pe = pe or cls._channel_pe_for(config, title_id)
-        return super()._get_live_playback_resources(_with_account(config), playback_id, pe)
+        return super()._get_live_playback_resources(_with_account(config), playback_id, pe,
+                                                    fairplay=fairplay)
 
     @classmethod
     def _get_session_handoff_token(cls, config: dict, channel_id: str) -> str | None:
@@ -1148,6 +1150,15 @@ class AmazonSportsScraper(AmazonPrimeFreeScraper, BaseScraper):
     def prepare_license_request(cls, challenge: bytes, config: dict, channel_id: str | None = None,
                                 sht: str | None = None) -> tuple[bytes, dict]:
         return super().prepare_license_request(challenge, _with_account(config), channel_id, sht)
+
+    fairplay_license_url = 'https://atv-ps.amazon.com/playback/drm/GetFairPlayLicense'
+
+    def _fairplay_envelope(self, station_id: str) -> str | None:
+        self._ensure_live_action(station_id)
+        return self._channel_pe_for({**self.config, **self.cache}, station_id)
+
+    def _fairplay_title_id(self, station_id: str) -> str:
+        return self._event({**self.config, **self.cache}, station_id)['playback_id']
 
     def resolve(self, raw_url: str) -> str:
         if not raw_url.startswith('primefree://'):
