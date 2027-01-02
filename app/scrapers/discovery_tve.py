@@ -146,6 +146,8 @@ class DiscoveryTVEScraper(BaseScraper):
     scrape_interval = 180
     stream_audit_enabled = True
     license_url = LICENSE_BASE
+    playback_drm = ('widevine',)
+    widevine_stream_type = 'dash'
     all_channels_require_drm_bridge = True
 
     # How the account is entitled: through a TV provider (Adobe Pass TVE, the
