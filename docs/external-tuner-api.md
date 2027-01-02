@@ -127,7 +127,7 @@ subject to the optional feed selection. Retired channels are left out.
       "logo_url": "https://...",
       "group": "Latino",
       "number": 5000,
-      "drm": []
+      "drm": ["widevine", "fairplay"]
     }
   ]
 }
@@ -136,7 +136,7 @@ subject to the optional feed selection. Retired channels are left out.
 - `source` + `channel_id` together identify a channel. They're stable across scrapes;
   use them as your key and to call `prepare`.
 - `drm` lists possible systems for `/playback`. Discovery never starts a stream.
-  An empty list means the source has no integration with this endpoint.
+  An empty list means this channel has no playback option through this endpoint.
   Existing `/prepare` support is unchanged.
 - `tvg_id` matches the `channel` attribute in `/xmltv`.
 - `gracenote_id`, `logo_url`, `group` and `number` can be `null`. `number` is
@@ -216,7 +216,7 @@ FastChannels resolves the stream before returning the player URLs.
 ```
 
 Follow redirects on `stream_url`. The stream type can be `hls` or `dash`.
-Disney TVE uses HLS for both systems. Keep the API token off the player requests.
+Keep the API token off the player requests.
 FastChannels handles provider credentials, certificate requests and license
 formatting. Use the returned URLs as supplied, even when a provider wraps the
 challenge or response in JSON or base64.
@@ -242,6 +242,29 @@ Other playback errors include `error` and a stable `code`.
 | 502 | `sign_in_needed` | Sign in again in FastChannels |
 | 502 | `not_in_plan` | Channel outside the account plan |
 | 502 | `provider_error` | Other resolution failure, try again later |
+
+#### Provider formats
+
+Use each channel’s `drm` list to choose a system, then read `stream_type` and
+the FairPlay `content_id` rule from the response. Availability depends on
+the feed, account and current program.
+
+| Source | Widevine | FairPlay | FairPlay `content_id` |
+| --- | --- | --- | --- |
+| `directv`, `disney_tve`, `espn` | HLS | HLS | `after_scheme` |
+| `amazon_prime_free`, `amazon_sports` | DASH | HLS | `key_uri` |
+| `paramount` | DASH | HLS | `query:ContentId` |
+| `cnn_tve`, `hbomax`, `hulu_live`, `nbc_tve`, `peacock`, `sling`, `vix` | DASH | HLS | `after_scheme` |
+| `fubo`, `pbs`, `roku`, `tennis_tve`, `versant_tve` | DASH | HLS | `after_scheme` |
+| `discovery_tve` | DASH | — | — |
+
+Fubo and Roku require a channel marked for DRM bridging. PBS lists DRM feeds
+scraped as DASH. Paramount lists only `channel:` entries. Some Tennis feeds
+and membership-only MS NOW sign-ins offer Widevine only.
+
+Use a native player for ViX Widevine. ViX restricts cross-origin requests
+for video segments, so a browser can load the DASH manifest and license
+yet fail to play the stream.
 
 ### `GET /xmltv`
 
