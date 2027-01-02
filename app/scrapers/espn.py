@@ -1352,6 +1352,10 @@ class ESPNScraper(BaseScraper):
             if key not in NETWORKS:
                 return None
 
+        def scope():
+            identity = [self.config.get(k) for k in ('refresh_token', 'adobe_client_id', 'adobe_device_fingerprint')]
+            return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
         def mint():
             minted = self._mint_airing(key, fairplay=True) if event else self._mint(key, fairplay=True)
             # Same headers as the Widevine license: the BAM token the stream
@@ -1359,6 +1363,7 @@ class ESPNScraper(BaseScraper):
             token = self.config.get('anon_access_token' if minted['license_auth'] == 'anon' else 'access_token')
             return {
                 'manifest': minted['manifest_url'],
+                'scope': scope(),  # The account refresh token can rotate during mint.
                 'license_url': _FAIRPLAY_EVENT_LICENSE_URL if event else _FAIRPLAY_LICENSE_URL,
                 'license_headers': {
                     **_BAM_HEADERS,
@@ -1367,9 +1372,7 @@ class ESPNScraper(BaseScraper):
                 },
             }
 
-        identity = [self.config.get(k) for k in ('refresh_token', 'adobe_client_id', 'adobe_device_fingerprint')]
-        scope = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-        return self.fairplay_cached((EVENT_STREAM_PREFIX if event else SCHEME) + key, mint, scope=scope)
+        return self.fairplay_cached((EVENT_STREAM_PREFIX if event else SCHEME) + key, mint, scope=scope())
 
     def audit_resolve(self, raw_url: str) -> str:
         if raw_url.startswith(EVENT_STREAM_PREFIX):

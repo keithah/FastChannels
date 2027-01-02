@@ -50,3 +50,21 @@ def test_directv_channel_activation_and_identity_refresh(monkeypatch):
     assert scraper._fairplay_identity() == 'cookie'
     scraper.config['bearer_token'] = 'other'
     assert not scraper._fairplay_identity()
+
+
+def test_playback_does_not_follow_account_change(monkeypatch):
+    scraper = directv.DirectvScraper({'bearer_token': 'first'})
+
+    def fetch(bearer, cookies, context, ccid):
+        return dict(fallback_url=f'https://cdn.example/{bearer}.m3u8',
+                    play_token=bearer, cached_at=time.time())
+
+    playback = Mock(side_effect=fetch)
+    monkeypatch.setattr(directv, '_fetch_channel_playback', playback)
+    raw = 'directv://123/resource'
+    assert scraper.resolve_fairplay(raw)['play_token'] == 'first'
+    assert scraper.resolve(raw) == 'https://cdn.example/first.m3u8'
+    assert playback.call_count == 1
+    scraper.config['bearer_token'] = 'second'
+    assert scraper.resolve_fairplay(raw)['play_token'] == 'second'
+    assert playback.call_count == 2

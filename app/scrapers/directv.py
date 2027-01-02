@@ -1413,7 +1413,8 @@ class DirectvScraper(BaseScraper):
             raise RuntimeError(f'DirecTV Stream: malformed stream_url: {raw_url}')
 
         cached = (self.cache.get('directv_playback') or {}).get(ccid)
-        if cached and (time.time() - float(cached.get('cached_at', 0))) < _PLAYBACK_CACHE_TTL:
+        if (cached and cached.get('scope') == self._playback_scope(self.config)
+                and time.time() - float(cached.get('cached_at', 0)) < _PLAYBACK_CACHE_TTL):
             return cached['fallback_url']
 
         bearer = self.config.get('bearer_token')
@@ -1437,7 +1438,7 @@ class DirectvScraper(BaseScraper):
             raise RuntimeError(f'DirecTV Stream: could not resolve playback for channel {ccid}')
 
         playback = dict(self.cache.get('directv_playback') or {})
-        playback[ccid] = result
+        playback[ccid] = {**result, 'scope': self._playback_scope(self.config)}
         self._update_cache('directv_playback', playback)
         return result['fallback_url']
 
@@ -1456,13 +1457,14 @@ class DirectvScraper(BaseScraper):
             'play_token': playback['play_token'],
         }
 
-    def _fairplay_scope(self) -> str:
-        tokens = [self.config.get(key) for key in ('bearer_token', 'activation_token')]
+    @staticmethod
+    def _playback_scope(config: dict) -> str:
+        tokens = [config.get(key) for key in ('bearer_token', 'activation_token')]
         return hashlib.sha256(json.dumps(tokens).encode()).hexdigest()
 
     def _fairplay_identity(self) -> str:
         cached = self.cache.get('directv_fairplay_identity') or {}
-        if cached.get('scope') == self._fairplay_scope() and cached.get('expires_at', 0) > time.time():
+        if cached.get('scope') == self._playback_scope(self.config) and cached.get('expires_at', 0) > time.time():
             return cached.get('cookie') or ''
         return ''
 
@@ -1483,7 +1485,7 @@ class DirectvScraper(BaseScraper):
         except (TypeError, ValueError):
             pass
         self._update_cache('directv_fairplay_identity', {
-            'cookie': cookie, 'expires_at': expires_at, 'scope': self._fairplay_scope(),
+            'cookie': cookie, 'expires_at': expires_at, 'scope': self._playback_scope(self.config),
         })
         return cookie
 
@@ -1604,7 +1606,7 @@ class DirectvScraper(BaseScraper):
         play_token = None
         license_content_id = channel_id or ''
         cached = (config.get('directv_playback') or {}).get(channel_id) if channel_id else None
-        if cached:
+        if cached and cached.get('scope') == cls._playback_scope(config):
             play_token = cached.get('play_token')
             license_content_id = (
                 cached.get('license_content_id')

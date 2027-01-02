@@ -51,3 +51,18 @@ def test_espn_event_tve():
     assert session['license_url'] == espn._FAIRPLAY_EVENT_LICENSE_URL
     assert session['license_headers']['Authorization'] == 'anon'
     assert scraper.resolve_fairplay(raw + '?end=1') is None
+
+
+def test_rotated_token_keeps_manifest_and_license_together(monkeypatch):
+    scraper = espn.ESPNScraper({'refresh_token': 'initial'})
+    monkeypatch.setattr(espn, '_refresh_bam_token', Mock(return_value={
+        'accessToken': 'signed', 'refreshToken': 'rotated'}))
+    scraper._current_airing = Mock(return_value={'source': {'playbackId': 'pid'}})
+    scraper.session.post = Mock(return_value=playback_response())
+    raw = espn.SCHEME + next(iter(espn.NETWORKS))
+    assert scraper.resolve_fairplay(raw)['license_headers']['Authorization'] == 'signed'
+    assert scraper.resolve_fairplay(raw)['license_headers']['Authorization'] == 'signed'
+    assert scraper.session.post.call_count == 1
+    scraper.config.update(refresh_token='other', access_token='new')
+    assert scraper.resolve_fairplay(raw)['license_headers']['Authorization'] == 'new'
+    assert scraper.session.post.call_count == 2
