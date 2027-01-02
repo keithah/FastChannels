@@ -1,4 +1,5 @@
 """Offline fixtures for external tuner playback."""
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -6,7 +7,9 @@ import pytest
 import requests
 
 from app.scrapers.fubo import FuboScraper
+from app.scrapers.roku import RokuScraper
 from app.scrapers.sling import SlingScraper
+from app.scrapers.vix import ViXScraper
 
 
 @pytest.fixture(autouse=True)
@@ -57,3 +60,50 @@ def test_sling_template_and_subscriber():
     scraper.config['subscriber_id'] = 'other'
     scraper.session.get.return_value.text = 'URI="skd://other.example/fairplay/id"'
     assert scraper.resolve_fairplay('sling://channel') is None
+
+
+def test_roku_protected_channel_only():
+    scraper = RokuScraper()
+    channel = SimpleNamespace(requires_drm_bridge=False, stream_url='roku://station')
+    assert scraper.playback_drm_for(channel) == ()
+    channel.requires_drm_bridge = True
+    assert scraper.playback_drm_for(channel) == ('widevine', 'fairplay')
+    scraper._cooldown_active = Mock(return_value=False)
+    scraper._ensure_session = Mock(return_value=True)
+    scraper._cached_play_id = Mock(return_value='play')
+    scraper._persist_session = Mock()
+    data = {'url': 'https://osm.sr.roku.com/live.m3u8'}
+    scraper._api_post = Mock(return_value=Mock(status_code=200, json=lambda: data))
+    assert scraper.resolve_fairplay(channel.stream_url) is None
+    data['drm'] = {'fairplay': {'licenseServer': 'https://license.sr.roku.com/?session=fp'}}
+    session = scraper.resolve_fairplay(channel.stream_url)
+    body = scraper._api_post.call_args.kwargs['json_body']
+    assert (body['playId'], body['mediaFormat'], body['drmType']) == ('play', 'm3u', 'fairplay')
+    assert session['license_url'] == data['drm']['fairplay']['licenseServer']
+    assert scraper.prepare_fairplay_license_request(b'spc', '', session)[0] == b'spc'
+    data.update(url='https://osm.sr.roku.com/live.mpd', drm={'widevine': {'licenseServer': 'https://wv.sr.roku.com'}})
+    assert scraper.resolve_widevine(channel) == data['url']
+    body = scraper._api_post.call_args.kwargs['json_body']
+    assert (body['mediaFormat'], body['drmType']) == ('mpeg-dash', 'widevine')
+
+
+def test_vix_media_and_license():
+    scraper = ViXScraper()
+    scraper._video_token = Mock(return_value='token')
+    content = {
+        'media': [
+            {'type': 'application/dash+xml', 'url': 'https://example/live.mpd', 'licenseUrl': 'https://example/wv'},
+            {'type': 'application/x-mpegURL', 'url': 'https://example/live.m3u8', 'licenseUrl': 'https://example/fp'},
+        ],
+        'clientCertificates': {'fairplay': {'data': 'Y2Vy\ndA=='}},
+    }
+    scraper.session.post = Mock(return_value=Mock(json=lambda: {'content': content}))
+    channel = SimpleNamespace(stream_url='vix://vid/chan')
+    assert scraper.resolve_widevine(channel) == 'https://example/live.mpd'
+    session = scraper.resolve_fairplay(channel.stream_url)
+    assert session['certificate'] == 'Y2VydA=='
+    assert session['license_url'] == 'https://example/fp'
+    body, headers = scraper.prepare_fairplay_license_request(b'spc', 'skd://id', session)
+    assert json.loads(body) == {'spc': 'c3Bj', 'assetid': 'id'}
+    assert headers['Content-Type'] == 'application/json' and headers['Origin'] == 'https://vix.com'
+    assert scraper.process_fairplay_license_response(b'{"ckc":"Y2tj"}', session) == b'ckc'
