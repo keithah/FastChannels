@@ -3675,19 +3675,41 @@ def _save_playback_updates(source_id, scraper):
                 logger.warning('[playback] source %s persistence failed (%s)', source_id, type(exc).__name__)
 
 
+def _check_playback_url(url):
+    if not isinstance(url, str) or any(c.isspace() or ord(c) < 32 for c in url):
+        raise ValueError('Malformed playback URL')
+    parsed = urlsplit(url)
+    if (parsed.scheme not in ('https', 'http') or not parsed.hostname
+            or parsed.username is not None or parsed.port == 0):
+        raise ValueError('Malformed playback URL')
+
+
+def _checked_fairplay_session(scraper, raw_url):
+    session = scraper.resolve_fairplay(raw_url)
+    if not session or not session.get('manifest') or not session.get('license_url'):
+        return None
+    _check_playback_url(session['manifest'])
+    _check_playback_url(session['license_url'])
+    if encoded := session.get('certificate'):
+        if not base64.b64decode(encoded, validate=True).strip():
+            raise ValueError('Empty FairPlay certificate')
+    elif url := session.get('certificate_url') or scraper.fairplay_certificate_url:
+        _check_playback_url(url)
+    else:
+        return None
+    return session
+
+
 def resolve_playback(channel, drm):
     """Resolve an external tune and save the credentials needed by subsequent requests."""
     scraper = registry.get(channel.source.name)(config=channel.source.config or {})
     try:
         if drm == 'fairplay':
-            session = scraper.resolve_fairplay(channel.stream_url)
-            if session and not (session.get('license_url') and (
-                    session.get('certificate') or session.get('certificate_url') or scraper.fairplay_certificate_url)):
-                return scraper, None
-        else:
-            session = {'manifest': scraper.resolve_widevine(channel)}
-        if not session or not (session.get('manifest') or '').startswith(('https://', 'http://')):
+            return scraper, _checked_fairplay_session(scraper, channel.stream_url)
+        session = {'manifest': scraper.resolve_widevine(channel)}
+        if not (session['manifest'] or '').startswith(('https://', 'http://')):
             return scraper, None
+        _check_playback_url(session['manifest'])
         return scraper, session
     finally:
         _save_playback_updates(channel.source_id, scraper)
@@ -3731,12 +3753,7 @@ def fairplay_certificate(source_name):
     channel = _fairplay_channel(source_name, request.args.get('channel_id'))
     scraper, session = _fairplay_session(channel)
     if encoded := session.get('certificate'):
-        try:
-            cert = base64.b64decode(encoded, validate=True)
-        except (ValueError, TypeError):
-            abort(502)
-        if not cert.strip():
-            abort(502)
+        cert = base64.b64decode(encoded, validate=True)
         return Response(cert, mimetype='application/octet-stream', headers={'Cache-Control': 'no-store'})
 
     url = session.get('certificate_url') or scraper.fairplay_certificate_url
@@ -3782,7 +3799,7 @@ def fairplay_license(source_name):
     scraper = registry.get(source_name)(config=channel.source.config or {})
     try:
         for attempt in range(2):
-            session = scraper.resolve_fairplay(channel.stream_url)
+            session = _checked_fairplay_session(scraper, channel.stream_url)
             if not session:
                 raise ValueError('Missing FairPlay session')
             try:

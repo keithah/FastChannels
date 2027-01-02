@@ -421,3 +421,47 @@ def test_server_side_fairplay_wrapping(client, upstream, monkeypatch, kind, body
     assert upstream.call_args.kwargs['headers']['Content-Type'] == 'application/custom'
     upstream.return_value = response(b'{"error":"private"}')
     assert client.post(LICENSE, headers=KEY, data=b'spc').status_code == 502
+
+
+@pytest.mark.parametrize('field,value', [
+    ('manifest', 'https:///no-host'),
+    ('manifest', 'https://cdn/live\r\ninvalid'),
+    ('license_url', 'invalid'),
+    ('license_url', 'https://user:password@example/license'),
+    ('certificate_url', 'https://example:bad/cert'),
+    ('certificate', 'invalid!'),
+])
+def test_invalid_fairplay_session_is_not_advertised(client, upstream, monkeypatch, field, value):
+    session = dict(manifest='https://cdn/live', license_url='https://example/license')
+    session[field] = value
+    monkeypatch.setattr(Disney, 'resolve_fairplay', Mock(return_value=session))
+    assert tune(client).json['code'] == 'provider_error'
+    assert client.get(BASE + '/vid/fairplay.m3u8').status_code == 502
+    assert client.post(LICENSE, headers=KEY, data=b'spc').status_code == 502
+    upstream.assert_not_called()
+
+
+def test_registered_providers_have_local_player_routes(client, monkeypatch):
+    from urllib.parse import unquote, urlsplit
+
+    monkeypatch.setattr(external_player, '_catalog_channel', Mock(return_value=Channel.query.one()))
+    monkeypatch.setattr(play, 'resolve_playback', Mock(return_value=(None, {'manifest': 'https://cdn/live'})))
+    adapter = client.application.url_map.bind('localhost')
+    for source in sorted(external_player.DRM_BRIDGE_TRUSTED_SOURCES):
+        cls = external_player.registry.get(source)
+        if not cls or not cls.playback_drm:
+            continue
+        assert cls.license_url
+        monkeypatch.setattr(cls, 'playback_drm_for', Mock(return_value=cls.playback_drm))
+        for drm in cls.playback_drm:
+            info = tune(client, source=source, channel_id='channel:abc', drm=drm).json
+            details = info['drm']
+            for url, method in [(info['stream_url'], 'GET'), (details['license_url'], 'POST')]:
+                target = urlsplit(url)
+                assert target.netloc == 'localhost'
+                endpoint, params = adapter.match(unquote(target.path), method=method)
+                assert endpoint.startswith('play.')
+                if method == 'GET':
+                    assert params['channel_id'] == 'channel:abc'
+            if drm == 'fairplay':
+                assert adapter.match(urlsplit(details['certificate_url']).path)[0] == 'play.fairplay_certificate'
