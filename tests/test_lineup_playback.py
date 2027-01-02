@@ -58,6 +58,10 @@ def test_sling_template_and_subscriber():
     assert (headers['Env'], headers['User-Id'], headers['Channel-Id']) == ('production', 'sub', 'channel')
     assert scraper.resolve_fairplay('sling://channel') == session
     scraper.session.get.assert_called_once()
+    channel = SimpleNamespace(stream_url='sling://channel')
+    assert scraper.resolve_widevine(channel) is None
+    scraper._get_json.return_value['playback_info']['dash_manifest_url'] = 'https://cdn.example/live.mpd'
+    assert scraper.resolve_widevine(channel) == 'https://cdn.example/live.mpd'
     scraper.config['subscriber_id'] = 'other'
     scraper.session.get.return_value.text = 'URI="skd://other.example/fairplay/id"'
     assert scraper.resolve_fairplay('sling://channel') is None

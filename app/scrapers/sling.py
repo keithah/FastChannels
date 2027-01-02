@@ -284,6 +284,15 @@ class SlingScraper(BaseScraper):
 
     # ── FairPlay (HLS) ────────────────────────────────────────────────────────
 
+    def resolve_widevine(self, channel) -> str | None:
+        # resolve() also accepts HLS templates, which the DASH proxy cannot serve.
+        guid = (channel.stream_url or "").removeprefix("sling://").strip()
+        if not guid:
+            return None
+        playback = self._current_schedule(guid).get("playback_info") or {}
+        url = (playback.get("dash_manifest_url") or "").strip()
+        return url if url and "{" not in url else None
+
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         if not (raw_url or "").startswith("sling://"):
             return None
