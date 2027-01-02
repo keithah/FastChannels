@@ -34,6 +34,8 @@ stream limit for ~2 minutes, so there's no stream audit.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -124,6 +126,14 @@ _PLAYBACK_HD = {
     'video': {'codecs': {'values': [{'type': 'H264', 'width': 1920, 'height': 1080, 'framerate': 60,
                                      'level': '4.2', 'profile': 'HIGH'}], 'selection_mode': 'ONE'}},
     'drm': {'values': [{'type': 'WIDEVINE', 'version': 'MODULAR', 'security_level': 'L1'}], 'selection_mode': 'ALL'},
+}
+
+_PLAYBACK_FAIRPLAY = {
+    **_PLAYBACK,
+    'drm': {'values': [{'type': 'FAIRPLAY'}], 'selection_mode': 'ALL'},
+    'manifest': {**_PLAYBACK['manifest'], 'type': 'HLS'},
+    'segments': {'values': [{'type': 'FMP4', 'encryption': {'mode': 'CBCS', 'type': 'CENC'}, 'https': True}],
+                 'selection_mode': 'ONE'},
 }
 
 _LATLON_RE = re.compile(r'^\s*(-?\d{1,2}(?:\.\d+)?)\s*[, ]\s*(-?\d{1,3}(?:\.\d+)?)\s*$')
@@ -260,6 +270,9 @@ class HuluLiveScraper(BaseScraper):
     scrape_interval = 360
     epg_quality = 'full'
     license_url = LICENSE_BASE
+    playback_drm = ('widevine', 'fairplay')
+    widevine_stream_type = 'dash'
+    fairplay_ckc = 'base64'
     all_channels_require_drm_bridge = True
     # Each playlist call holds a stream slot for ~2 minutes: no audit, and no
     # manifest probe after a tune.
@@ -566,10 +579,7 @@ class HuluLiveScraper(BaseScraper):
             return first['eab']
         raise RuntimeError(f'Hulu + Live TV: nothing is airing on {channel_id} right now')
 
-    def resolve(self, raw_url: str, hd: bool = False) -> str:
-        if not raw_url.startswith(SCHEME):
-            raise ValueError(f'Unsupported Hulu stream URL: {raw_url}')
-        cid = raw_url[len(SCHEME):]
+    def _playlist(self, cid: str, playback: dict) -> dict:
         lat, lon = self._latlon()
         device = self.config.get('device_identifier') or uuid.uuid4().hex.upper()
         if not self.config.get('device_identifier'):
@@ -578,7 +588,7 @@ class HuluLiveScraper(BaseScraper):
             'device_identifier': device, 'deejay_device_id': _WEB_DEEJAY_ID, 'version': 1, 'all_cdn': True,
             'content_eab_id': self._current_eab(cid), 'channel_id': cid, 'play_intent': 'live',
             'lat': lat, 'long': lon, 'region': 'US', 'language': 'en', 'guid': device, 'unencrypted': True,
-            'xlink_support': False, 'interface_version': '1.15.1', 'network_mode': 'wifi', 'playback': _PLAYBACK_HD if hd else _PLAYBACK,
+            'xlink_support': False, 'interface_version': '1.15.1', 'network_mode': 'wifi', 'playback': playback,
         }
         r = self._request('POST', PLAYLIST, timeout=_PLAY_TIMEOUT, json=body)
         try:
@@ -593,10 +603,37 @@ class HuluLiveScraper(BaseScraper):
             if r.status_code == 403:
                 raise TVENotAuthorizedError(f'Hulu + Live TV refused this channel: {message} ({code})')
             raise RuntimeError(f'Hulu + Live TV playlist: HTTP {r.status_code} {message} ({code})')
+        return data
+
+    def resolve(self, raw_url: str, hd: bool = False) -> str:
+        if not raw_url.startswith(SCHEME):
+            raise ValueError(f'Unsupported Hulu stream URL: {raw_url}')
+        cid = raw_url[len(SCHEME):]
+        data = self._playlist(cid, _PLAYBACK_HD if hd else _PLAYBACK)
         if data.get('wv_server'):
             self._update_cache('dash_cache', {cid: {'license_url': data['wv_server'], 'cached_at': time.time()}})
         logger.info('[hulu_live] tuned %s (%s)', cid, data.get('content_eab_id', '')[:60])
         return data['stream_url']
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        if not (raw_url or '').startswith(SCHEME):
+            return None
+
+        def scope():
+            # Hulu reuses the serial on relink and may rotate the token during the request.
+            return hashlib.sha256(self._link()['device_token'].encode()).hexdigest()
+
+        def mint():
+            data = self._playlist(raw_url[len(SCHEME):], _PLAYBACK_FAIRPLAY)
+            if not data.get('fp_server'):
+                raise RuntimeError('Hulu + Live TV: missing FairPlay license URL')
+            return {'manifest': data['stream_url'], 'license_url': data['fp_server'],
+                    'certificate_url': data.get('fp_cert') or '', 'scope': scope()}
+
+        return self.fairplay_cached(raw_url, mint, scope=scope())
+
+    def prepare_fairplay_license_request(self, spc: bytes, key_uri: str, session: dict) -> tuple[bytes, dict]:
+        return base64.b64encode(spc), {'Content-Type': 'application/octet-stream'}
 
     def live_manifest(self, raw_url: str, hd: bool = False) -> str:
         """A full, current MPD for a channel, for players to poll.
