@@ -48,6 +48,7 @@ Key facts established by probing:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -81,6 +82,7 @@ SITE = 'usanetwork'
 DEFAULT_API_BASE = 'https://usanetwork.api.viewlift.com'
 DEFAULT_API_KEY = 'WX41iaJiOw7hJW8sNbDP5JpVwmjaH6t6y3xbQUsc'
 WIDEVINE_LICENSE_URL = f'{DEFAULT_API_BASE}/v1/license/widevine/acquire'
+FAIRPLAY_LICENSE_URL = f'{DEFAULT_API_BASE}/v1/license/fairplay/acquire'
 # Where the sign-in status/errors are kept (app/tve/status.py, signin_notice).
 NETWORK_KEY = 'versant'
 
@@ -164,6 +166,10 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
     license_url = WIDEVINE_LICENSE_URL
     # Every channel is Widevine/PlayReady CENC DASH — see module docstring.
     all_channels_require_drm_bridge = True
+    # The FairPlay HLS asset of the same entitlement answer, as the site's own
+    # player uses it in Safari: the SPC as-is with that asset's X-AxDRM-Message.
+    playback_drm = ('widevine', 'fairplay')
+    widevine_stream_type = 'dash'
     config_schema = [
         ConfigField('sign_in_method', 'How do you get MS NOW?', field_type='select', default='tve',
                     options=[{'value': 'tve', 'label': 'Through my TV provider'},
@@ -459,16 +465,21 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
             self.resolve(raw_url)
         return raw_url
 
+    def _lookup(self, cid: str) -> tuple | None:
+        """(page config, its channel, the channel's key) for a channel id, None once it has left the site."""
+        page = self._page_config()
+        ch = page['channels'].get(cid)
+        key = _channel_key((ch or {}).get('title') or '')
+        return (page, ch, key) if ch and key else None
+
     def resolve(self, raw_url: str) -> str:
         if not raw_url.startswith(SCHEME):
             raise ValueError(f'Unsupported Versant TVE stream URL: {raw_url}')
         cid = raw_url[len(SCHEME):]
-        page = self._page_config()
-        ch = page['channels'].get(cid)
-        key = _channel_key((ch or {}).get('title') or '')
-        if not ch or not key:
+        found = self._lookup(cid)
+        if not found:
             raise RuntimeError(f'Versant TVE: channel {cid} is not on usanetwork.com/live any more.')
-        resource = key[1][2]
+        page, ch, key = found
 
         cached = (self.cache.get('versant_playback') or {}).get(cid) or {}
         if (cached.get('url') and time.time() - float(cached.get('cached_at', 0)) < _PLAYBACK_TTL
@@ -484,6 +495,48 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
                     raise
                 logger.warning('[versant_tve] %s; using the TV provider sign-in for MS NOW', exc)
 
+        widevine = self._video_assets(cid, page, ch, key).get('widevine') or {}
+        if not widevine.get('url') or not widevine.get('licenseToken'):
+            raise RuntimeError(f'Versant TVE: no Widevine stream returned for {cid}.')
+        return self._save_playback(cid, widevine)
+
+    # ── FairPlay (HLS) ────────────────────────────────────────────────────────
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        if not (raw_url or '').startswith(SCHEME):
+            return None
+        cid = raw_url[len(SCHEME):]
+        found = self._lookup(cid)
+        if not found:
+            return None
+        page, ch, key = found
+
+        def mint():
+            # Always the TV-provider sign-in; see playback_drm_for.
+            assets = self._video_assets(cid, page, ch, key)
+            fairplay = assets.get('fairPlayCmaf') or assets.get('fairPlay') or {}
+            if not fairplay.get('url') or not fairplay.get('licenseToken'):
+                raise RuntimeError(f'Versant TVE: no FairPlay stream returned for {cid}.')
+            license_url = fairplay.get('licenseUrl') or FAIRPLAY_LICENSE_URL
+            endpoint = urlsplit(license_url)
+            if endpoint.scheme != 'https' or endpoint.netloc != urlsplit(DEFAULT_API_BASE).netloc:
+                raise ValueError('Unexpected Versant license endpoint')
+            return {
+                'manifest': fairplay['url'],
+                'license_url': license_url,
+                'certificate_url': fairplay.get('certificateUrl') or '',
+                'license_headers': {'Origin': ORIGIN, 'Referer': ORIGIN + '/',
+                                    'X-AxDRM-Message': fairplay['licenseToken']},
+            }
+
+        auth = (self._account().config or {}).get('versant_mvpd_auth') or {}
+        identity = [auth.get(k) for k in ('mso_id', 'client_id', 'device_fingerprint', 'captured_at')]
+        return self.fairplay_cached(raw_url, mint, scope=hashlib.sha256(json.dumps(identity).encode()).hexdigest())
+
+    def _video_assets(self, cid: str, page: dict, ch: dict, key: tuple) -> dict:
+        """The entitlement answer's videoAssets (widevine, playReady, fairPlay) for
+        a channel, from the TV-provider sign-in."""
+        resource = key[1][2]
         session = self._viewlift_session()
         if session.get('decisions', {}).get(resource) is False:
             raise TVENotAuthorizedError(f'Versant TVE: {session.get("mso_id")} doesn\'t include {key[1][1]}.')
@@ -502,14 +555,19 @@ class VersantTVEScraper(MvpdCooldownMixin, BaseScraper):
         if status != 200 or not body.get('playable', True):
             raise RuntimeError(f'Versant TVE: entitlement for {cid} failed: HTTP {status} {body.get("errorCode") or ""}')
 
-        assets = ((body.get('linearchannel') or {}).get('streamingInfo') or {}).get('videoAssets') or {}
-        widevine = assets.get('widevine') or {}
-        if not widevine.get('url') or not widevine.get('licenseToken'):
-            raise RuntimeError(f'Versant TVE: no Widevine stream returned for {cid}.')
-        return self._save_playback(cid, widevine)
+        return ((body.get('linearchannel') or {}).get('streamingInfo') or {}).get('videoAssets') or {}
 
-    def _has_provider_signin(self) -> bool:
-        account = tve_account_for(self.source_name)
+    @classmethod
+    def playback_drm_for(cls, ch) -> tuple[str, ...]:
+        # MS NOW on a Membership alone is Widevine only: FairPlay needs the TV-provider sign-in.
+        if ch.source_channel_id == msnow.CHANNEL_ID and msnow.configured((ch.source.config if ch.source else None) or {}):
+            if not cls._has_provider_signin():
+                return ('widevine',)
+        return cls.playback_drm
+
+    @classmethod
+    def _has_provider_signin(cls) -> bool:
+        account = tve_account_for(cls.source_name)
         return bool(account and ((account.config or {}).get('versant_mvpd_auth') or {}).get('client_id'))
 
     def _membership_asset(self) -> dict:

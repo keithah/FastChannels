@@ -35,7 +35,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from .base import BaseScraper, ChannelData, ConfigField, ProgramData, EVENT_CHANNEL_TAG, infer_language
+from .base import IOS_SAFARI_UA, BaseScraper, ChannelData, ConfigField, ProgramData, EVENT_CHANNEL_TAG, infer_language
 from ..gracenote_map import resolve_gracenote
 from ..tve.adobe_pass import TVEAuthError, TVENotAuthorizedError
 
@@ -75,6 +75,21 @@ _CHANNEL_CATEGORIES = {'HBO': 'Entertainment', 'HBO Comedy': 'Comedy', 'HBO Dram
                        'HBO Hits': 'Movies', 'HBO Movies': 'Movies'}
 _SIGN_IN_MSG = ('HBO Max: not signed in yet — add your email and password and use '
                 '"Sign in" for HBO Max under Settings.')
+
+
+def bolt_ios_client(body: dict, app: str, version: str, device: str) -> dict:
+    """Make a Bolt playbackInfo body an iOS client's and return the headers that go with
+    it (CNN's too): a web client is given FairPlay keys but a DASH manifest."""
+    body['deviceInfo'].update({
+        'platform': 'IOS', 'deviceType': 'mobile', 'make': 'Apple', 'model': 'iPhone',
+        'browser': {'name': 'Safari', 'version': '18.0'}, 'os': {'name': 'iOS', 'version': '17'},
+        'player': {'sdk': {'name': 'Beam Player Mobile', 'version': version},
+                   'mediaEngine': {'name': 'GLUON_IOS', 'version': '11.1.0'},
+                   'playerView': {'height': 1080, 'width': 1920}},
+    })
+    return {'User-Agent': IOS_SAFARI_UA,
+            'x-device-info': f'{app}/{version} (mobile/mobile; iOS/17; {device})',
+            'x-disco-client': f'IOS:17:{app}:{version}'}
 
 
 class HBOMaxScraper(BaseScraper):
