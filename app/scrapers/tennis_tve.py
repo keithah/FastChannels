@@ -134,6 +134,8 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
     stream_audit_enabled = True
     license_url = _LICENSE_URL
     all_channels_require_drm_bridge = True
+    playback_drm = ('widevine', 'fairplay')
+    widevine_stream_type = 'dash'
 
     config_schema = [
         ConfigField('sign_in_method', 'How do you get Tennis Channel?', field_type='select', default='tve',
@@ -270,18 +272,32 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
         self.resolve(raw_url)
         return raw_url
 
-    def resolve(self, raw_url: str) -> str:
+    @staticmethod
+    def _parse(raw_url: str) -> tuple[str, str, bool]:
         if not raw_url.startswith(SCHEME):
             raise ValueError(f'Unsupported Tennis Channel stream URL: {raw_url}')
         path, _, query = raw_url[len(SCHEME):].partition('?')
         epg, _, content = path.partition('/')
         if not epg or not content:
             raise ValueError(f'Unsupported Tennis Channel stream URL: {raw_url}')
-        if 'free=1' not in query and self._subscriber():
+        return epg, content, 'free=1' in query.split('&')
+
+    @classmethod
+    def playback_drm_for(cls, channel) -> tuple[str, ...]:
+        try:
+            epg, _, free = cls._parse(channel.stream_url or '')
+        except ValueError:
+            return ()
+        # Only the older DASH API can serve feeds missing from the new site.
+        return ('widevine',) if free and epg not in CONTENT_IDS else cls.playback_drm
+
+    def resolve(self, raw_url: str) -> str:
+        epg, content, free = self._parse(raw_url)
+        if not free and self._subscriber():
             return self._keep(epg, self.direct_session().playback())
-        if 'free=1' not in query and (session := self._provider_session()):
+        if not free and (session := self._provider_session()):
             return self._keep(epg, self._provider_stream(session))
-        if 'free=1' in query and epg in CONTENT_IDS:
+        if free and epg in CONTENT_IDS:
             try:
                 entry = free_stream(epg)
             except (requests.RequestException, RuntimeError) as exc:
@@ -293,13 +309,13 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
         if cached and cached.get('content') == content and float(cached.get('exp') or 0) - time.time() > _STREAM_MIN_LIFE:
             return cached['stream']
         # The free feeds need no code; an empty body keeps Akamai from 400ing the POST.
-        params = {} if 'free=1' in query else {'authorization_code': self._access_code(content, self._media_token())}
+        params = {} if free else {'authorization_code': self._access_code(content, self._media_token())}
         r = self.session.post(f'{SITE}/api/v3/contents/{content}/access/dash', params=params, data=b'',
                               timeout=20, headers={'Accept': 'application/json'})
         data = _json(r).get('data') or {}
         stream = data.get('stream')
         drm_token = data.get('drmToken') or (data.get('multiDrm') or {}).get('token')
-        if 'free=1' not in query and r.status_code == 400 and 'stream not available' in _reason(r).lower():
+        if not free and r.status_code == 400 and 'stream not available' in _reason(r).lower():
             raise self._legacy_sign_in_needed()
         if not r.ok or not stream:
             raise RuntimeError(f'Tennis Channel: stream access refused: HTTP {r.status_code} {_reason(r)}')
@@ -308,6 +324,21 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
                         'exp': int(m.group(1)) if m else time.time() + 60}
         self._update_cache('tennis_streams', streams)
         return stream
+
+    def resolve_fairplay(self, raw_url: str) -> dict | None:
+        epg, _, free = self._parse(raw_url)
+        key = f'tennis_site:{epg}'
+        if free:
+            if epg not in CONTENT_IDS:
+                return None
+            return self.fairplay_cached(key, lambda: free_stream(epg, fairplay=True))
+        if self._subscriber():
+            direct = self.direct_session()
+            return self.fairplay_cached(key, lambda: direct.playback(fairplay=True), scope=direct.key)
+        provider = self._provider_session()
+        if not provider:
+            raise self._legacy_sign_in_needed()
+        return self.fairplay_cached(key, lambda: self._provider_stream(provider, fairplay=True), scope=provider.key)
 
     def _legacy_sign_in_needed(self) -> TVEAuthError:
         return self._sign_in_needed(
@@ -348,9 +379,9 @@ class TennisTVEScraper(MvpdCooldownMixin, BaseScraper):
         return ProviderSession(auth['mso_id'], auth['site_device'], self.cache.get(PROVIDER_SESSION_KEY),
                                lambda session: self._save_session(PROVIDER_SESSION_KEY, session))
 
-    def _provider_stream(self, session: ProviderSession) -> dict:
+    def _provider_stream(self, session: ProviderSession, *, fairplay: bool = False) -> dict:
         try:
-            return session.playback()
+            return session.playback(fairplay=fairplay)
         except SignInRefused as exc:
             raise self._sign_in_needed(f'Tennis Channel: the {session.mso_id} sign-in has expired — sign in again '
                                        'under Settings → TV Everywhere.') from exc

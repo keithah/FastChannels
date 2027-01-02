@@ -13,8 +13,8 @@ when the older API has none; app/tve/link_login.py for the TV-provider link.
 - What's kept is the site's own session cookies. They renew themselves on
   responses, so the newest ones are saved after each play.
 - Playback: POST /api/playback {contentId} with those cookies → {status:
-  READY, stream: {dash, drm: {token, systems}}} or {status: BLOCKED, gate:
-  login | subscribe | geo | ...}. Widevine through EZDRM, with the token in the
+  READY, stream: {dash, hls, drm: {token, systems}}} or {status: BLOCKED, gate:
+  login | subscribe | geo | ...}. Widevine and FairPlay through EZDRM, with the token in the
   license URL's CustomData. The free channels need no cookies.
 - TV provider: POST /api/mvpd/start {mvpd, deviceId} → an Adobe link that works
   on any device; POST /api/mvpd/status with the same body then answers
@@ -133,11 +133,22 @@ def request_playback(cookies: dict, content_id: str = CONTENT_ID) -> tuple[dict,
     return body, _session_cookies(s.cookies)
 
 
-def stream_entry(body: dict) -> dict:
+def stream_entry(body: dict, *, fairplay: bool = False) -> dict:
     """A READY answer as the scraper's cached-stream record."""
     stream = body.get('stream') or {}
     drm = stream.get('drm') or {}
     token = drm.get('token')
+    if fairplay:
+        system = next((item for item in drm.get('systems') or [] if item.get('system') == 'fairplay'), {})
+        url = system.get('licenseUrl')
+        if not (stream.get('hls') and token and url and system.get('certificateUrl')):
+            raise RuntimeError('Tennis Channel: the site returned no FairPlay stream.')
+        if any(urlsplit(target).scheme != 'https' or not urlsplit(target).hostname
+               for target in (url, system['certificateUrl'], stream['hls'])):
+            raise RuntimeError('Tennis Channel: invalid FairPlay destination.')
+        return {'manifest': stream['hls'], 'certificate_url': system['certificateUrl'],
+                'license_url': f'{url}{"&" if "?" in url else "?"}CustomData={quote(token, safe="")}',
+                'expires_at': min(time.time() + 600, _expiry(token) - 60)}
     url = next((s.get('licenseUrl') for s in drm.get('systems') or [] if s.get('system') == 'widevine'), None)
     if not stream.get('dash') or not token or not url:
         raise RuntimeError('Tennis Channel: the site returned no Widevine stream.')
@@ -221,7 +232,7 @@ class ProviderSession:
         else:
             raise RuntimeError(f'Tennis Channel: could not renew the {self.mso_id} sign-in ({status}).')
 
-    def playback(self) -> dict:
+    def playback(self, *, fairplay: bool = False) -> dict:
         fresh = not self.cookies
         if fresh:
             self.renew()
@@ -232,18 +243,18 @@ class ProviderSession:
         if body['status'] == 'READY':
             if kept and kept != self.cookies:
                 self.store(kept)
-            return {**stream_entry(body), 'session': PROVIDER_SESSION_KEY}
+            return {**stream_entry(body, fairplay=fairplay), 'session': PROVIDER_SESSION_KEY}
         if body.get('gate') == 'geo':
             raise TVENotAuthorizedError('Tennis Channel: not available in your location.')
         raise RuntimeError(f'Tennis Channel: the site refused the stream ({body.get("gate") or body["status"]}).')
 
 
-def free_stream(channel_id: str) -> dict:
+def free_stream(channel_id: str, *, fairplay: bool = False) -> dict:
     """A free channel's cached-stream record; no sign-in involved."""
     body, _ = request_playback({}, CONTENT_IDS[channel_id])
     if body['status'] != 'READY':
         raise RuntimeError(f'Tennis Channel: the site refused the stream ({body.get("gate") or body["status"]}).')
-    return {**stream_entry(body), 'content_id': CONTENT_IDS[channel_id]}
+    return {**stream_entry(body, fairplay=fairplay), 'content_id': CONTENT_IDS[channel_id]}
 
 
 def live_guide() -> dict[str, list[dict]]:
@@ -310,7 +321,7 @@ class DirectSession:
         if self.saved.get('plan') != plan:
             self._store(**{**self.saved, 'plan': plan})
 
-    def playback(self) -> dict:
+    def playback(self, *, fairplay: bool = False) -> dict:
         """The stream for Tennis Channel, signing in (again) when needed."""
         had_session = bool(self.saved.get('cookies'))
         body = self._ask(self.cookies())
@@ -318,7 +329,7 @@ class DirectSession:
             body = self._ask(self._sign_in())
         if body['status'] == 'READY':
             self._note_plan('active')
-            return stream_entry(body)
+            return stream_entry(body, fairplay=fairplay)
         gate = body.get('gate')
         if gate == 'subscribe':
             self._note_plan('none')
