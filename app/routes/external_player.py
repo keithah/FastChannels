@@ -108,7 +108,7 @@ def channels():
         'logo_url': ch.logo_url,
         'group': ch.category,
         'number': ch.number,
-        'drm': getattr(registry.get(ch.source.name), 'playback_drm', ()),
+        'drm': cls.playback_drm_for(ch) if (cls := registry.get(ch.source.name)) else (),
     } for ch in _catalog_channels()]
     return jsonify(version=API_VERSION, channels=rows)
 
@@ -165,7 +165,7 @@ def playback():
     if _is_retired(channel):
         return jsonify(error='Channel has retired', code='retired'), 410
     cls = registry.get(source)
-    if not cls or drm not in cls.playback_drm:
+    if not cls or drm not in cls.playback_drm_for(channel):
         return jsonify(error='DRM unavailable for this channel', code='drm_not_available'), 409
     try:
         _, session = resolve_playback(channel, drm)
@@ -181,15 +181,17 @@ def playback():
 
     base = f"{request.host_url}play/{source}"
     cid = quote(channel_id, safe='')
+    stream_type = 'hls'
     if drm == 'fairplay':
         stream = f'{base}/{cid}/fairplay.m3u8'
         details = dict(type=drm, license_url=f'{base}/fairplay/license?channel_id={cid}',
                        certificate_url=f'{base}/fairplay/certificate?channel_id={cid}',
                        content_id=cls.fairplay_content_id)
     else:
-        stream = f'{base}/{cid}.m3u8'
+        stream_type = cls.widevine_stream_type
+        stream = f'{base}/{cid}/dash.mpd' if stream_type == 'dash' else f'{base}/{cid}.m3u8'
         details = dict(type=drm, license_url=f'{base}/license?channel_id={cid}')
-    return jsonify(version=API_VERSION, stream_url=stream, stream_type='hls', drm=details)
+    return jsonify(version=API_VERSION, stream_url=stream, stream_type=stream_type, drm=details)
 
 
 @external_player_bp.get('/xmltv')

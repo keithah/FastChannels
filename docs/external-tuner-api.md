@@ -190,7 +190,9 @@ the user's FastChannels Player settings.
 
 ### `POST /playback`
 
-Players with their own DRM support can tune Disney TVE directly through this API.
+Players with their own DRM support can request any system listed in the
+channel’s `drm` array. An empty array means this channel has no `/playback`
+option. The example below uses Disney TVE.
 Call it for every tune, requesting one system. Discard the response after the tune.
 
 ```json
@@ -215,7 +217,9 @@ FastChannels resolves the stream before returning the player URLs.
 
 Follow redirects on `stream_url`. The stream type can be `hls` or `dash`.
 Disney TVE uses HLS for both systems. Keep the API token off the player requests.
-FastChannels handles provider credentials and license headers.
+FastChannels handles provider credentials, certificate requests and license
+formatting. Use the returned URLs as supplied, even when a provider wraps the
+challenge or response in JSON or base64.
 
 - For `widevine`, the DRM object contains only `type` and `license_url`.
   POST the raw challenge to receive the raw license.

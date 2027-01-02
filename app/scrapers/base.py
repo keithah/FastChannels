@@ -1,11 +1,15 @@
+import base64
 import copy
+import json
 import logging
 import math
+import re
 import socket
 import time
 import unicodedata
 from abc import ABC, abstractmethod
 from typing import Optional
+from urllib.parse import urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -14,6 +18,11 @@ from urllib3.util.retry import Retry
 from ..sports import normalize_league, normalize_sport, sport_for_league
 
 logger = logging.getLogger(__name__)
+
+SAFARI_UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 '
+             '(KHTML, like Gecko) Version/18.0 Safari/605.1.15')
+IOS_SAFARI_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 '
+                 '(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')
 
 _SPANISH_LANGUAGE_MARKERS = (
     'en espanol',
@@ -842,12 +851,44 @@ class BaseScraper(ABC):
 
     # External playback is opt-in. Listing a channel must never mint a stream.
     playback_drm: tuple[str, ...] = ()
+    widevine_stream_type = 'hls'
     fairplay_certificate_url = ''
+    fairplay_certificate_headers: dict = {}
+    fairplay_ckc = ''  # raw, or 'base64' or 'json:path/to/base64'
     fairplay_content_id = 'after_scheme'
+
+    @classmethod
+    def playback_drm_for(cls, channel) -> tuple[str, ...]:
+        """Narrow playback_drm using catalog metadata only."""
+        return cls.playback_drm
+
+    def resolve_widevine(self, channel) -> str | None:
+        """Preflight the same stream served by the local HLS or DASH route."""
+        return self.resolve(channel.stream_url)
 
     def resolve_fairplay(self, raw_url: str) -> dict | None:
         """Return a server-only session with manifest, license_url and license_headers."""
         return None
+
+    @staticmethod
+    def hls_skd_uri(manifest_url: str, headers: dict, timeout: int = 20) -> str:
+        """Follow one or two HLS playlist hops to the FairPlay skd:// key URI, '' if there
+        is none. Cookies are kept between the hops, as a player keeps them: Fubo's CDN
+        names its access token in one and refuses a child playlist without it."""
+        current = manifest_url
+        with requests.Session() as http:
+            for _ in range(3):
+                r = http.get(current, headers=headers, timeout=timeout)
+                r.raise_for_status()
+                text = r.text or ''
+                if (m := re.search(r'URI="(skd://[^"]+)"', text)):
+                    return m.group(1)
+                nxt = next((ln.strip() for ln in text.splitlines()
+                            if ln.strip() and not ln.strip().startswith('#')), None)
+                if not nxt:
+                    break
+                current = urljoin(r.url or current, nxt)   # r.url: after any redirect
+        return ''
 
     def _set_fairplay_session(self, key, session):
         # Only write this channel. The store merges concurrent tunes and prunes
@@ -874,17 +915,39 @@ class BaseScraper(ABC):
         """Return True if the provider rejected stale credentials and a retry can help."""
         return False
 
+    def prepare_fairplay_license_request(self, spc: bytes, key_uri: str, session: dict) -> tuple[bytes, dict]:
+        """Wrap the player challenge here. Never use the client key URI as a destination."""
+        return spc, session.get('license_headers') or {}
+
+    def process_fairplay_license_response(self, response_bytes: bytes, session: dict) -> bytes:
+        """Unwrap a provider response without exposing the envelope to the player."""
+        if not self.fairplay_ckc:
+            return response_bytes
+        value = response_bytes
+        if self.fairplay_ckc.startswith('json:'):
+            value = json.loads(response_bytes)
+            for part in self.fairplay_ckc[5:].split('/'):
+                value = value[int(part) if isinstance(value, list) else part]
+            value = value.encode('ascii')
+        elif self.fairplay_ckc != 'base64':
+            raise ValueError('Unknown FairPlay response format')
+        value = value.strip()
+        return base64.b64decode(value + b'=' * (-len(value) % 4), validate=True)
+
     def fairplay_license(self, spc: bytes, key_uri: str, session: dict) -> bytes:
-        """Raw SPC/CKC exchange. Providers needing the SKD URI or wrapping override this."""
-        response = requests.post(session['license_url'], data=spc, timeout=20, allow_redirects=False,
-                                 headers={'Content-Type': 'application/octet-stream',
-                                          **(session.get('license_headers') or {})})
+        """Raw SPC/CKC at the player boundary, provider formatting on the server."""
+        data, headers = self.prepare_fairplay_license_request(spc, key_uri, session)
+        response = requests.post(session['license_url'], data=data, timeout=20, allow_redirects=False,
+                                 headers={'Content-Type': 'application/octet-stream', **headers})
         response.raise_for_status()
-        ckc = response.content
         mime = response.headers.get('Content-Type', '').lower()
-        if (response.status_code != 200 or not ckc.strip() or mime.startswith('text/')
-                or 'json' in mime or 'xml' in mime or ckc.lstrip().startswith((b'{', b'[', b'<'))):
+        if response.status_code != 200 or (not self.fairplay_ckc and (
+                mime.startswith('text/') or 'json' in mime or 'xml' in mime
+                or response.content.lstrip().startswith((b'{', b'[', b'<')))):
             raise ValueError('FairPlay license refused')
+        ckc = self.process_fairplay_license_response(response.content, session)
+        if not ckc.strip():
+            raise ValueError('Empty FairPlay license')
         return ckc
 
     @classmethod

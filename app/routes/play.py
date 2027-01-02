@@ -3681,10 +3681,11 @@ def resolve_playback(channel, drm):
     try:
         if drm == 'fairplay':
             session = scraper.resolve_fairplay(channel.stream_url)
-            if session and not (session.get('license_url') and scraper.fairplay_certificate_url):
+            if session and not (session.get('license_url') and (
+                    session.get('certificate') or session.get('certificate_url') or scraper.fairplay_certificate_url)):
                 return scraper, None
         else:
-            session = {'manifest': scraper.resolve(channel.stream_url)}
+            session = {'manifest': scraper.resolve_widevine(channel)}
         if not session or not (session.get('manifest') or '').startswith(('https://', 'http://')):
             return scraper, None
         return scraper, session
@@ -3695,10 +3696,10 @@ def resolve_playback(channel, drm):
 def _fairplay_channel(source_name, channel_id):
     from .external_player import _catalog_channel
     cls = registry.get(source_name)
-    if not cls or 'fairplay' not in cls.playback_drm or not channel_id:
+    if not cls or not channel_id:
         abort(404)
     channel = _catalog_channel(source_name, channel_id)
-    if channel is None:
+    if channel is None or 'fairplay' not in cls.playback_drm_for(channel):
         abort(404)
     if _channel_is_retired(channel):
         abort(410)
@@ -3727,10 +3728,24 @@ def fairplay_manifest(source_name, channel_id):
 
 @play_bp.get('/play/<source_name>/fairplay/certificate')
 def fairplay_certificate(source_name):
-    _fairplay_channel(source_name, request.args.get('channel_id'))
-    url = registry.get(source_name).fairplay_certificate_url
-    key = 'fairplay:cert:' + hashlib.sha256(url.encode()).hexdigest()
-    redis = _amazon_sht_redis()
+    channel = _fairplay_channel(source_name, request.args.get('channel_id'))
+    scraper, session = _fairplay_session(channel)
+    if encoded := session.get('certificate'):
+        try:
+            cert = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            abort(502)
+        if not cert.strip():
+            abort(502)
+        return Response(cert, mimetype='application/octet-stream', headers={'Cache-Control': 'no-store'})
+
+    url = session.get('certificate_url') or scraper.fairplay_certificate_url
+    headers = {**scraper.fairplay_certificate_headers, **(session.get('certificate_headers') or {})}
+    # Only share static, unauthenticated certificates across tunes.
+    redis = None
+    if not headers and not session.get('certificate_url'):
+        key = 'fairplay:cert:' + hashlib.sha256(url.encode()).hexdigest()
+        redis = _amazon_sht_redis()
     if redis:
         try:
             cached = redis.get(key)
@@ -3739,7 +3754,7 @@ def fairplay_certificate(source_name):
         except Exception:
             logger.debug('[fairplay] certificate cache unavailable')
     try:
-        result = _requests.get(url, timeout=15)
+        result = _requests.get(url, headers=headers, timeout=15, allow_redirects=not headers)
         result.raise_for_status()
     except _requests.RequestException:
         abort(502)
@@ -3752,7 +3767,7 @@ def fairplay_certificate(source_name):
             redis.setex(key, 86400, base64.b64encode(result.content).decode('ascii'))
         except Exception:
             logger.debug('[fairplay] certificate cache write failed')
-    return Response(result.content, mimetype='application/octet-stream')
+    return Response(result.content, mimetype='application/octet-stream', headers={'Cache-Control': 'no-store'})
 
 
 @play_bp.post('/play/<source_name>/fairplay/license')

@@ -359,3 +359,65 @@ def test_failed_remint_keeps_cooldown(client, upstream):
         assert client.post(LICENSE, headers=KEY, data=b'spc').status_code == 502
     assert upstream.call_count == 1
     assert Disney._post_playback.call_count == 2
+
+
+def test_per_channel_availability_precedes_all_fairplay_requests(client, monkeypatch):
+    def systems(cls, channel):
+        return ('widevine',) if channel.source_channel_id == 'vid' else cls.playback_drm
+
+    monkeypatch.setattr(Disney, 'playback_drm_for', classmethod(systems))
+    assert client.get(API + '/channels', headers=AUTH).json['channels'][0]['drm'] == ['widevine']
+    assert tune(client).json['code'] == 'drm_not_available'
+    assert client.get(BASE + '/vid/fairplay.m3u8').status_code == 404
+    assert client.get(BASE + '/fairplay/certificate?channel_id=vid').status_code == 404
+    assert client.post(LICENSE, headers=KEY, data=b'spc').status_code == 404
+    Disney._bam_token.assert_not_called()
+
+
+def test_widevine_dash_uses_custom_preflight_and_local_urls(client, monkeypatch):
+    resolve = Mock(return_value='https://cdn/private')
+    monkeypatch.setattr(Disney, 'resolve_widevine', resolve)
+    monkeypatch.setattr(Disney, 'widevine_stream_type', 'dash')
+    assert tune(client, drm='widevine').json == dict(
+        version=1, stream_type='dash', stream_url=BASE + '/vid/dash.mpd',
+        drm=dict(type='widevine', license_url=BASE + '/license?channel_id=vid'))
+    resolve.assert_called_once_with(Channel.query.one())
+
+
+def test_session_certificates_bypass_shared_cache(client, upstream, monkeypatch):
+    cache = Mock()
+    monkeypatch.setattr(play, '_amazon_sht_redis', cache)
+    session = dict(manifest='https://cdn/stream', license_url='https://license', certificate='Y2VydA==')
+    monkeypatch.setattr(Disney, 'resolve_fairplay', Mock(return_value=session))
+    monkeypatch.setattr(Disney, 'fairplay_certificate_url', '')
+    url = tune(client).json['drm']['certificate_url']
+    assert client.get(url).data == b'cert'
+    session['certificate'] = 'invalid!'
+    assert client.get(url).status_code == 502
+    requests.get.assert_not_called()
+    del session['certificate']
+    assert tune(client).status_code == 409
+    session['certificate_url'] = 'https://cdn/per-session'
+    assert client.get(url).data == b'cert'
+    monkeypatch.setattr(Disney, 'fairplay_certificate_headers', {'User-Agent': 'test'})
+    session['certificate_headers'] = {'Authorization': 'secret'}
+    assert client.get(url).headers['Cache-Control'] == 'no-store'
+    requests.get.assert_called_with('https://cdn/per-session', timeout=15, allow_redirects=False,
+                                    headers={'Authorization': 'secret', 'User-Agent': 'test'})
+    cache.assert_not_called()
+
+
+@pytest.mark.parametrize('kind,body', [('base64', b'Y2tj'), ('json:data/0', b'{"data":["Y2tj"]}')])
+def test_server_side_fairplay_wrapping(client, upstream, monkeypatch, kind, body):
+    def wrap(self, spc, uri, session):
+        return spc + uri.encode(), {'Content-Type': 'application/custom'}
+
+    monkeypatch.setattr(Disney, 'prepare_fairplay_license_request', wrap)
+    monkeypatch.setattr(Disney, 'fairplay_ckc', kind)
+    upstream.return_value = response(body)
+    upstream.return_value.headers['Content-Type'] = 'application/json' if kind.startswith('json') else 'text/plain'
+    assert client.post(LICENSE, headers=KEY, data=b'spc').data == b'ckc'
+    assert upstream.call_args.kwargs['data'] == b'spcskd://abc?name=value'
+    assert upstream.call_args.kwargs['headers']['Content-Type'] == 'application/custom'
+    upstream.return_value = response(b'{"error":"private"}')
+    assert client.post(LICENSE, headers=KEY, data=b'spc').status_code == 502
